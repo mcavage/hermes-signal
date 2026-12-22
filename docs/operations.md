@@ -15,6 +15,8 @@ What the volume stores:
 - `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive (`~/.hermes`), auto-saved every 30 minutes and on `hermes-services stop`, auto-restored on recreate by `hermes-bootstrap`.
 - `/var/lib/hermes-signal/hermes-workspace.tar.gz` — compact `~/workspace` archive (excludes `node_modules`, `.venv`, build caches; saved automatically whenever >= 20 MB headroom remains on the cloud volume), auto-restored on recreate by `hermes-bootstrap`.
 
+If either archive can't be restored, it is kept as `<archive>.unrestored-<timestamp>` instead of being overwritten by the next save.
+
 Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
 
 ```bash

@@ -346,14 +346,24 @@ tar_workspace_state() {
   [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
 }
 
-# Atomically move a temp archive onto $HS_PERSIST_DIR (stage on destination fs
-# first so the final rename is atomic and never leaves a half-written tarball).
-atomic_publish_persist() {
-  local src="$1" dst="$2" stage="${2}.tmp.$$"
-  as_root cp -f "$src" "$stage" || { as_root rm -f "$stage"; return 1; }
-  as_root chown "$(id -u):$(id -g)" "$stage" || { as_root rm -f "$stage"; return 1; }
-  as_root chmod 600 "$stage" || { as_root rm -f "$stage"; return 1; }
-  as_root mv -f "$stage" "$dst" || { as_root rm -f "$stage"; return 1; }
+# persist_archive <tmp> <dest>: move an archive onto the cloud volume. Writes next
+# to the target, flushes, then renames, so stopping the sandbox right after a save
+# can't leave a truncated archive in place of a good one.
+persist_archive() {
+  local tmp="$1" dest="$2" new=""
+  # Leftovers from a save that was cut off.
+  as_root find "$HS_PERSIST_DIR" -maxdepth 1 -name "${dest##*/}.new.*" -mmin +60 -delete || true
+  if new="$(as_root mktemp "$dest.new.XXXXXX")" \
+     && as_root install -o "$(id -u)" -g "$(id -g)" -m 0600 "$tmp" "$new" \
+     && as_root sync "$new" \
+     && as_root mv -f "$new" "$dest" \
+     && as_root sync -f "$HS_PERSIST_DIR"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  [ -n "$new" ] && as_root rm -f "$new"
+  rm -f "$tmp"
+  return 1
 }
 
 cmd_save() {
@@ -380,12 +390,7 @@ cmd_save() {
     rm -f "$tmp"
     die "failed to archive $HERMES_HOME"
   fi
-  chmod 600 "$tmp"
-  if ! atomic_publish_persist "$tmp" "$HS_PERSIST_STATE"; then
-    rm -f "$tmp"
-    die "failed to publish $HS_PERSIST_STATE"
-  fi
-  rm -f "$tmp"
+  persist_archive "$tmp" "$HS_PERSIST_STATE" || die "failed to write $HS_PERSIST_STATE"
   state_bytes="$(stat -c '%s' "$HS_PERSIST_STATE" 2>/dev/null || wc -c < "$HS_PERSIST_STATE")"
   if [ "$quiet" = 0 ]; then
     sz="$(du -h "$HS_PERSIST_STATE" | awk '{print $1}')"
@@ -401,10 +406,11 @@ cmd_save() {
     if tar_workspace_state "$wtmp"; then
       avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
       new_kb="$(du -sk "$wtmp" 2>/dev/null | awk '{print $1}')"
+      # The previous archive stays until the new one is on disk, so its space
+      # doesn't count as available.
       budget_kb=$(( ${avail_kb:-0} - 20480 ))
       if [ "${new_kb:-0}" -le "$budget_kb" ]; then
-        chmod 600 "$wtmp"
-        if atomic_publish_persist "$wtmp" "$HS_PERSIST_WORKSPACE"; then
+        if persist_archive "$wtmp" "$HS_PERSIST_WORKSPACE"; then
           ws_status="saved"
           ws_bytes="$(stat -c '%s' "$HS_PERSIST_WORKSPACE" 2>/dev/null || wc -c < "$HS_PERSIST_WORKSPACE")"
           if [ "$quiet" = 0 ]; then
@@ -413,8 +419,8 @@ cmd_save() {
           fi
         else
           ws_status="error"
+          echo "warning: failed to write $HS_PERSIST_WORKSPACE" >&2
         fi
-        rm -f "$wtmp"
       else
         rm -f "$wtmp"
         ws_status="skipped_over_budget"

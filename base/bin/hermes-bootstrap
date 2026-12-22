@@ -26,12 +26,24 @@ log="$HERMES_HOME/logs/kit-bootstrap.log"
 
 printf '=== hermes-bootstrap %s\n' "$(date -u +%FT%TZ)" >>"$log"
 
+# Keep an archive we couldn't restore: the first auto-save would overwrite it.
+set_aside() {
+  local kept
+  kept="$1.unrestored-$(date -u +%Y%m%d-%H%M%S)"
+  if sudo -n mv "$1" "$kept"; then
+    echo "Kept it as $kept" >&2
+  else
+    echo "warning: could not set aside $1" >&2
+  fi
+}
+
 # Restore persisted user state on a fresh $HERMES_HOME (skip if config.yaml or
 # state.db already exists, e.g. on a retained local volume).
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
    && [ ! -f "$HERMES_HOME/state.db" ] && [ ! -f "$HERMES_HOME/.env" ]; then
   if ! check_tar_safe "$HS_PERSIST_STATE" 268435456 2>>"$log"; then
     echo "warning: ignoring unsafe or unreadable persisted state $HS_PERSIST_STATE (see $log)" >&2
+    set_aside "$HS_PERSIST_STATE"
   else
     echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
     rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
@@ -41,6 +53,7 @@ if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
       echo "Restored persisted Hermes state."
     else
       echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2
+      set_aside "$HS_PERSIST_STATE"
     fi
   fi
 fi
@@ -50,12 +63,14 @@ if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_WORKSPACE" ] \
    && [ -z "$(ls -A "$WORKSPACE" 2>/dev/null)" ]; then
   if ! check_tar_safe "$HS_PERSIST_WORKSPACE" 134217728 2>>"$log"; then
     echo "warning: ignoring unsafe or unreadable persisted workspace $HS_PERSIST_WORKSPACE (see $log)" >&2
+    set_aside "$HS_PERSIST_WORKSPACE"
   else
     echo "Restoring persisted workspace from $HS_PERSIST_WORKSPACE ..."
     if tar -xzf "$HS_PERSIST_WORKSPACE" -C "$WORKSPACE" --no-same-owner --no-same-permissions >>"$log" 2>&1; then
       echo "Restored persisted workspace."
     else
       echo "warning: failed to restore $HS_PERSIST_WORKSPACE (see $log)" >&2
+      set_aside "$HS_PERSIST_WORKSPACE"
     fi
   fi
 fi
