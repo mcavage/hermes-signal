@@ -55,19 +55,32 @@ RUN set -eux; \
         > /opt/hermes-agent/app/install-stamp.json; \
     fi; \
     printf 'docker\n' > /opt/hermes-agent/app/.install_method; \
-    # Publish the resident pm-runtime descriptor and stamp pmRuntime so
-    # `hermes pm` works cleanly under distribution=docker (Issue #4).
-    mkdir -p /opt/hermes-agent/pm-runtime; \
-    /opt/hermes-agent/.venv/bin/python -I -B -c 'import json, pathlib, site; \
+    # Publish the resident pm-runtime descriptor, baseline [all] venv selection
+    # (so lazy plugin extras like `web` extend the shipped venv instead of
+    # building a partial venv under ~/.hermes/installs that drops `mcp`), and
+    # stamp pmRuntime + runtimeDir so `hermes pm` works cleanly under
+    # distribution=docker (Issue #4).
+    mkdir -p /opt/hermes-agent/pm-runtime /opt/hermes-agent/tools; \
+    HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
+    /opt/hermes-agent/.venv/bin/python -I -B -c 'import json, pathlib, re, site, tomllib; \
+      app_dir = pathlib.Path("/opt/hermes-agent/app"); \
       pm_dir = pathlib.Path("/opt/hermes-agent/pm-runtime"); \
+      tools_dir = pathlib.Path("/opt/hermes-agent/tools"); \
       (pm_dir / "pm-runtime.json").write_text(json.dumps({ \
         "python": "/opt/hermes-agent/.venv/bin/python", \
         "sitePackages": site.getsitepackages()[0], \
       }, indent=2) + "\n", encoding="utf-8"); \
-      stamp_p = pathlib.Path("/opt/hermes-agent/app/install-stamp.json"); \
+      stamp_p = app_dir / "install-stamp.json"; \
       stamp = json.loads(stamp_p.read_text(encoding="utf-8")); \
       stamp["pmRuntime"] = str(pm_dir); \
-      stamp_p.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")'; \
+      stamp["runtimeDir"] = str(tools_dir); \
+      stamp_p.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8"); \
+      opt = tomllib.loads((app_dir / "pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("optional-dependencies", {}); \
+      extras = ["all"]; \
+      [extras.extend(e.strip() for e in m.group(1).split(",") if e.strip()) for dep in opt.get("all", []) if (m := re.search(r"\[([^\]]+)\]", dep))]; \
+      from pm.build_env import _record_selection; \
+      _record_selection(app_dir, extras); \
+      (tools_dir / "facts.json").chmod(0o644)'; \
     rm -rf /opt/hermes-agent/app/tests /opt/hermes-agent/app/tests-js \
            /opt/hermes-agent/app/evals /opt/hermes-agent/app/website \
            /opt/hermes-agent/app/apps /opt/hermes-agent/app/ui-tui \
@@ -76,7 +89,10 @@ RUN set -eux; \
            /root/.cache /tmp/* /tmp/.[!.]*; \
     supervisord --version; \
     /opt/hermes-agent/.venv/bin/hermes --version; \
-    HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check /opt/hermes-agent/.venv/bin/hermes pm status; \
+    HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
+      /opt/hermes-agent/.venv/bin/hermes pm status; \
+    HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
+      /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"]), "baseline venv selection out of sync"'; \
     rm -rf /tmp/.hermes-build-check
 
 COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
@@ -85,6 +101,7 @@ COPY etc/supervisord-hermes.conf etc/profile.sh /etc/hermes-signal/
 
 ENV HERMES_SIGNAL_ROLE=hermes-container \
     HERMES_HOME=/home/agent/.hermes \
+    HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
     HERMES_PYTHON=/opt/hermes-agent/.venv/bin/python \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

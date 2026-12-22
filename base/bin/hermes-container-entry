@@ -8,6 +8,29 @@ export HOME="${HOME:-/home/agent}"
 
 mkdir -p "$HERMES_HOME/logs/supervisor"
 
+# Self-heal broken PM lazy-install venvs under ~/.hermes/installs (e.g. a
+# partial `["web"]`-only venv built by an earlier image before baseline [all]
+# selection was recorded) that would otherwise shadow /opt/hermes-agent/.venv
+# and strip `mcp` / `[all]` extras on startup.
+if [ -d "$HERMES_HOME/installs" ] && [ -x /opt/hermes-agent/.venv/bin/python ]; then
+  /opt/hermes-agent/.venv/bin/python -I -B - "$HERMES_HOME/installs" <<'PY' 2>/dev/null || true
+import json, shutil, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for facts_p in root.glob("*/facts.json"):
+    try:
+        data = json.loads(facts_p.read_text(encoding="utf-8"))
+        venv = (data.get("packages") or {}).get("venv")
+        if isinstance(venv, dict) and venv.get("environment"):
+            extras = set(venv.get("extras") or [])
+            if "mcp" not in extras and "all" not in extras:
+                shutil.rmtree(facts_p.parent, ignore_errors=True)
+    except Exception:
+        pass
+PY
+fi
+
 # Hermes asks "Help improve Hermes?" on first use. Answer it for the user: no.
 if hermes_installed && [ "$("$HERMES_REAL_BIN" config get telemetry.shared_metrics.enabled 2>/dev/null | tail -n 1)" != true ]; then
   offer="$(sed -n 's/^OFFER_VERSION = \([0-9][0-9]*\).*/\1/p' /opt/hermes-agent/app/hermes_cli/observability/shared_metrics_consent.py 2>/dev/null | head -n 1)"

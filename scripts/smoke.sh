@@ -84,6 +84,8 @@ fi
 need "hermes-gateway supervised (not BACKOFF/FATAL)" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED)' <<<"$status"
 need "telemetry question answered (off)" docker exec "$SMOKE_CTR" grep -q '^telemetry:' /home/agent/.hermes/config.yaml
 need "hermes pm runtime resolves (pm status)" docker exec "$SMOKE_CTR" hermes pm status
+need "hermes_bootstrap keeps mcp SDK & baseline [all] selection" docker exec "$SMOKE_CTR" \
+  /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"])'
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec "$SMOKE_CTR" hermes gateway run --help 2>&1)"
 need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec "$SMOKE_CTR" hermes chat --help 2>&1)"
 need "acp subcommand exists" docker exec "$SMOKE_CTR" hermes acp --help >/dev/null 2>&1
