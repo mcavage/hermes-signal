@@ -162,7 +162,7 @@ run_check() {
 }
 
 check_gateway_running() {
-  gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING
+  gwctl status hermes-gateway 2>/dev/null | grep RUNNING >/dev/null
 }
 
 check_gateway_proxy() {
@@ -173,7 +173,8 @@ check_gateway_proxy() {
 }
 
 check_java25() {
-  docker exec "$HS_SIGNAL_CTR" java -version 2>&1 | grep -Eq 'version "(2[5-9]|[3-9][0-9])'
+  # Avoid `grep -q` with `set -o pipefail`, which can SIGPIPE `java` (exit 141).
+  docker exec "$HS_SIGNAL_CTR" java -version 2>&1 | grep -E 'version "(2[5-9]|[3-9][0-9])' >/dev/null
 }
 
 check_allowlist() {

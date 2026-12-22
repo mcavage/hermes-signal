@@ -55,6 +55,19 @@ RUN set -eux; \
         > /opt/hermes-agent/app/install-stamp.json; \
     fi; \
     printf 'docker\n' > /opt/hermes-agent/app/.install_method; \
+    # Publish the resident pm-runtime descriptor and stamp pmRuntime so
+    # `hermes pm` works cleanly under distribution=docker (Issue #4).
+    mkdir -p /opt/hermes-agent/pm-runtime; \
+    /opt/hermes-agent/.venv/bin/python -I -B -c 'import json, pathlib, site; \
+      pm_dir = pathlib.Path("/opt/hermes-agent/pm-runtime"); \
+      (pm_dir / "pm-runtime.json").write_text(json.dumps({ \
+        "python": "/opt/hermes-agent/.venv/bin/python", \
+        "sitePackages": site.getsitepackages()[0], \
+      }, indent=2) + "\n", encoding="utf-8"); \
+      stamp_p = pathlib.Path("/opt/hermes-agent/app/install-stamp.json"); \
+      stamp = json.loads(stamp_p.read_text(encoding="utf-8")); \
+      stamp["pmRuntime"] = str(pm_dir); \
+      stamp_p.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")'; \
     rm -rf /opt/hermes-agent/app/tests /opt/hermes-agent/app/tests-js \
            /opt/hermes-agent/app/evals /opt/hermes-agent/app/website \
            /opt/hermes-agent/app/apps /opt/hermes-agent/app/ui-tui \
@@ -62,7 +75,9 @@ RUN set -eux; \
            /opt/hermes-agent/app/nix /opt/hermes-agent/app/contributors \
            /root/.cache /tmp/* /tmp/.[!.]*; \
     supervisord --version; \
-    /opt/hermes-agent/.venv/bin/hermes --version
+    /opt/hermes-agent/.venv/bin/hermes --version; \
+    HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check /opt/hermes-agent/.venv/bin/hermes pm status; \
+    rm -rf /tmp/.hermes-build-check
 
 COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
      bin/hermes-skills-sync bin/hermes-signal-lib /opt/hermes-signal/bin/

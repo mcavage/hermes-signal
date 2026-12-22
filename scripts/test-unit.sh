@@ -255,11 +255,17 @@ trav_info = tarfile.TarInfo("../escape"); trav_info.size = 1
 make_tar(f"{td}/trav.tgz", [(trav_info, b"x")])
 abs_info = tarfile.TarInfo("/etc/evil"); abs_info.size = 1
 make_tar(f"{td}/abs.tgz", [(abs_info, b"x")])
+# Truncated gzip archive must fail cleanly without a Python traceback.
+raw_ok = open(f"{td}/ok.tgz", "rb").read()
+open(f"{td}/trunc.tgz", "wb").write(raw_ok[: max(1, len(raw_ok) // 2)])
 PY
 check_tar_safe "$tmp/ok.tgz" || fail "clean tar rejected"
 assert_fails "symlink tar" check_tar_safe "$tmp/sym.tgz"
 assert_fails "traversal tar" check_tar_safe "$tmp/trav.tgz"
 assert_fails "absolute tar" check_tar_safe "$tmp/abs.tgz"
+trunc_err="$(check_tar_safe "$tmp/trunc.tgz" 2>&1 || true)"
+assert_fails "truncated gzip tar" check_tar_safe "$tmp/trunc.tgz"
+echo "$trunc_err" | grep -q "Traceback" && fail "truncated gzip printed traceback" || true
 
 HERMES_HOME="$tmp/home"
 HERMES_ENV_FILE="$HERMES_HOME/.env"

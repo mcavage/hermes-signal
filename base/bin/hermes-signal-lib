@@ -136,7 +136,7 @@ try:
             if total > max_bytes:
                 sys.stderr.write(f"refusing archive exceeding {max_bytes} uncompressed bytes\n")
                 sys.exit(1)
-except tarfile.TarError as exc:
+except (tarfile.TarError, EOFError, OSError) as exc:
     sys.stderr.write(f"invalid gzip tar archive {archive!r}: {exc}\n")
     sys.exit(1)
 PY
