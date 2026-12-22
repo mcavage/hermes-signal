@@ -120,7 +120,7 @@ fi
 
 # Distinguish genuine "not found" from auth/network/policy errors.
 inspect_err=""
-if ! inspect_err="$(sbx --cloud inspect "$SANDBOX_NAME" 2>&1 >/dev/null)"; then
+if ! inspect_err="$(sbx --cloud inspect "$SANDBOX_NAME" </dev/null 2>&1 >/dev/null)"; then
   if printf '%s' "$inspect_err" | grep -qiE 'not found|does not exist|no such sandbox'; then
     log "sandbox '$SANDBOX_NAME' does not exist in cloud account; nothing to rotate."
     exit 0
@@ -128,14 +128,18 @@ if ! inspect_err="$(sbx --cloud inspect "$SANDBOX_NAME" 2>&1 >/dev/null)"; then
   die "sbx --cloud inspect '$SANDBOX_NAME' failed: $inspect_err"
 fi
 
-# Determine whether rotation is needed (never swallow exec failures as "no update").
+# Determine whether rotation is needed (never swallow exec failures as "no update",
+# and separate stdout from stderr so sbx warnings never corrupt WORKLOAD_IMAGE).
 if [ "$FORCE_ROTATE" != "1" ]; then
+  err_f="$(mktemp /tmp/rot-err.XXXXXX)"
   wref_out=""
-  if ! wref_out="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' 2>&1)"; then
-    die "could not query WORKLOAD_IMAGE inside '$SANDBOX_NAME': $wref_out"
+  if ! wref_out="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' </dev/null 2>"$err_f")"; then
+    err_txt="$(cat "$err_f" 2>/dev/null || true)"; rm -f "$err_f"
+    die "could not query WORKLOAD_IMAGE inside '$SANDBOX_NAME': $err_txt"
   fi
-  wref="$(printf '%s\n' "$wref_out" | tail -n1 | tr -d '\r')"
-  if [ -n "$wref" ] && [[ "$wref" == *@sha256:* ]]; then
+  rm -f "$err_f"
+  wref="$(printf '%s\n' "$wref_out" | grep '@sha256:' | tail -n1 | tr -d '\r')"
+  if [ -n "$wref" ]; then
     cur_d="${wref#*@}"
     repo="${wref%%@*}"; repo="${repo%:*}"
     new_d="$(remote_digest "$repo" latest)" || die "could not query latest digest for $repo:latest"
@@ -147,10 +151,13 @@ if [ "$FORCE_ROTATE" != "1" ]; then
     log "root workload image moved forward: ${cur_d:0:19} -> ${new_d:0:19}"
   else
     # Fallback: check marker written by hermes-autoupdate; distinguish exec error from missing file.
+    err_f="$(mktemp /tmp/rot-err.XXXXXX)"
     marker_state=""
-    if ! marker_state="$(sbx --cloud exec "$SANDBOX_NAME" sh -c '[ -s /var/lib/hermes-signal-state/root-update-available ] && echo YES || echo NO' 2>&1)"; then
-      die "could not check root-update-available inside '$SANDBOX_NAME': $marker_state"
+    if ! marker_state="$(sbx --cloud exec "$SANDBOX_NAME" sh -c '[ -s /var/lib/hermes-signal-state/root-update-available ] && echo YES || echo NO' </dev/null 2>"$err_f")"; then
+      err_txt="$(cat "$err_f" 2>/dev/null || true)"; rm -f "$err_f"
+      die "could not check root-update-available inside '$SANDBOX_NAME': $err_txt"
     fi
+    rm -f "$err_f"
     if [ "$(printf '%s\n' "$marker_state" | tail -n1 | tr -d '\r')" != "YES" ]; then
       log "no root update pending for $SANDBOX_NAME; nothing to rotate."
       exit 0
@@ -165,20 +172,20 @@ fi
 #    Use --strict (when supported) and abort cleanly if save fails so we NEVER delete an unsaved sandbox.
 log "saving Hermes state inside $SANDBOX_NAME ..."
 if [ "$SANDBOX_VOLUME" != "none" ] && [ -n "$SANDBOX_VOLUME" ]; then
-  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save --strict \
+  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save --strict </dev/null \
     || die "hermes-signal save --strict failed inside '$SANDBOX_NAME'; aborting rotation before stop/rm to protect state"
 else
-  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save \
+  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save </dev/null \
     || die "hermes-signal save failed inside '$SANDBOX_NAME'; aborting rotation"
 fi
 
 # 2. Stop cleanly and wait until stopped so the cloud volume snapshots cleanly.
 log "stopping $SANDBOX_NAME ..."
-sbx --cloud stop "$SANDBOX_NAME"
+sbx --cloud stop "$SANDBOX_NAME" </dev/null
 stopped=0
 status=""
 for _ in $(seq 1 60); do
-  status="$(sbx --cloud inspect "$SANDBOX_NAME" --json 2>/dev/null \
+  status="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null 2>/dev/null \
     | python3 -I -c 'import json, sys; d=json.load(sys.stdin); print((d.get("status") or d.get("state") or "").lower())' 2>/dev/null || true)"
   if [ "$status" = "stopped" ]; then
     stopped=1
@@ -190,7 +197,7 @@ done
 
 # 3. Remove the old sandbox.
 log "removing stopped sandbox $SANDBOX_NAME ..."
-sbx --cloud rm --force "$SANDBOX_NAME"
+sbx --cloud rm --force "$SANDBOX_NAME" </dev/null
 
 # 4. Recreate detached on the latest kit with the same volume, shape, TTL, and kit args.
 args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
@@ -213,13 +220,13 @@ fi
 args+=("$SANDBOX_KIT")
 
 log "creating fresh sandbox: sbx ${args[*]}"
-sbx "${args[@]}"
+sbx "${args[@]}" </dev/null
 
 # 5. Wait for containers to come up and verify the new sandbox is reachable and updated.
 log "waiting for containers inside recreated $SANDBOX_NAME ..."
-sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure \
+sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure </dev/null \
   || die "recreated sandbox '$SANDBOX_NAME' failed container startup"
-new_wref="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' 2>/dev/null || true)"
+new_wref="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' </dev/null 2>/dev/null | grep '@sha256:' | tail -n1 | tr -d '\r' || true)"
 [ -n "$new_wref" ] || die "could not verify WORKLOAD_IMAGE on recreated sandbox '$SANDBOX_NAME'"
 if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [[ "$new_wref" == *"$cur_d" ]]; then
   die "recreated sandbox '$SANDBOX_NAME' still reports old WORKLOAD_IMAGE ($new_wref)"

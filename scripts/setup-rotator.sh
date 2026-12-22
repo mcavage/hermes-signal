@@ -280,14 +280,11 @@ ALLOWED_HOSTS=(
   github.com:443
   objects.githubusercontent.com:443
   release-assets.githubusercontent.com:443
-  api.sandboxes-cloud.docker.com:443
+  "*.docker.com:443"
   "*.sandboxes-cloud.docker.com:443"
-  hub.docker.com:443
-  api.docker.com:443
-  login.docker.com:443
-  auth.docker.com:443
-  auth.docker.io:443
-  registry-1.docker.io:443
+  "*.sandboxes.docker.com:443"
+  "*.docker.io:443"
+  registry.hub.docker.com:443
 )
 
 common_args=(
@@ -301,7 +298,9 @@ common_args=(
 for host in "${ALLOWED_HOSTS[@]}"; do
   common_args+=(--allow-network "$host")
 done
-common_args+=(--command "curl -fsSL ${SCRIPT_URL} | bash")
+# Download the complete script to a temp file before executing (never `curl | bash`,
+# where `sbx --cloud exec` would consume the remaining script from stdin!).
+common_args+=(--command "tmp=\$(mktemp /tmp/rotate.XXXXXX.sh) && curl -fsSL ${SCRIPT_URL} -o \"\$tmp\" && bash \"\$tmp\"; rc=\$?; rm -f \"\$tmp\"; exit \$rc")
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "Env file contents:"
