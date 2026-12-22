@@ -1,8 +1,7 @@
 #!/bin/bash
 # Prepare $HERMES_HOME on sandbox creation and restore compact user state from
 # a persisted cloud volume (/var/lib/hermes-signal/hermes-state.tar.gz and
-# hermes-workspace.tar.gz) if present. Idempotent and sub-second: Hermes itself
-# lives in the DHI-based hs-hermes container image (/opt/hermes-agent).
+# hermes-workspace.tar.gz) if present. Idempotent and sub-second.
 set -euo pipefail
 cd /
 . /opt/hermes-signal/bin/hermes-signal-lib
@@ -26,53 +25,58 @@ log="$HERMES_HOME/logs/kit-bootstrap.log"
 
 printf '=== hermes-bootstrap %s\n' "$(date -u +%FT%TZ)" >>"$log"
 
-# Keep an archive we couldn't restore: the first auto-save would overwrite it.
+# Keep an archive we couldn't restore under a unique name so the next auto-save
+# can never overwrite it, and mark restore-failed to inhibit blind overwrites.
 set_aside() {
-  local kept
-  kept="$1.unrestored-$(date -u +%Y%m%d-%H%M%S)"
-  if sudo -n mv "$1" "$kept"; then
-    echo "Kept it as $kept" >&2
+  local src="$1" kept
+  kept="${src}.unrestored-$(date -u +%Y%m%d-%H%M%S)-$$"
+  if sudo -n mv -n "$src" "$kept" 2>>"$log"; then
+    sudo -n sync -f "$(dirname "$src")" 2>/dev/null || true
+    echo "Kept unrestored archive as $kept" >&2
   else
-    echo "warning: could not set aside $1" >&2
+    echo "warning: could not set aside $src" >&2
   fi
+  sudo -n install -d -m 0755 "$HS_LOCAL_STATE_DIR" 2>/dev/null || true
+  printf '%s failed to restore %s\n' "$(date -u +%FT%TZ)" "$src" \
+    | sudo -n tee -a "$HS_RESTORE_FAILED_FILE" >/dev/null 2>&1 || true
 }
 
-# Restore persisted user state on a fresh $HERMES_HOME (skip if config.yaml or
-# state.db already exists, e.g. on a retained local volume).
+# Stage extraction into a private temp dir first so a truncated/corrupt archive
+# never leaves partial state in the live directory.
+restore_one() {
+  local archive="$1" dest="$2" max_bytes="$3" label="$4" stage=""
+  stage="$(mktemp -d /tmp/hs-restore.XXXXXX)"
+  if python3 -I -B "$HS_ARCHIVE_BIN" extract "$archive" "$stage" "$max_bytes" 10000 >>"$log" 2>&1; then
+    cp -a "$stage/." "$dest/" >>"$log" 2>&1
+    rm -rf "$stage"
+    echo "Restored persisted $label."
+    return 0
+  fi
+  rm -rf "$stage"
+  echo "warning: failed to restore $label from $archive (see $log)" >&2
+  set_aside "$archive"
+  return 1
+}
+
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
    && [ ! -f "$HERMES_HOME/state.db" ] && [ ! -f "$HERMES_HOME/.env" ]; then
-  if ! check_tar_safe "$HS_PERSIST_STATE" 268435456 2>>"$log"; then
-    echo "warning: ignoring unsafe or unreadable persisted state $HS_PERSIST_STATE (see $log)" >&2
-    set_aside "$HS_PERSIST_STATE"
-  else
-    echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
-    rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
-          "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
-          "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
-    if tar -xzf "$HS_PERSIST_STATE" -C "$HERMES_HOME" --no-same-owner --no-same-permissions >>"$log" 2>&1; then
-      echo "Restored persisted Hermes state."
-    else
-      echo "warning: failed to restore $HS_PERSIST_STATE (see $log)" >&2
-      set_aside "$HS_PERSIST_STATE"
+  echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
+  rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
+        "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
+        "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+  if ! restore_one "$HS_PERSIST_STATE" "$HERMES_HOME" 268435456 "Hermes state"; then
+    # Fall back to previous known-good generation if present.
+    if [ -r "${HS_PERSIST_STATE}.prev" ]; then
+      echo "Trying previous backup generation ${HS_PERSIST_STATE}.prev ..." >&2
+      restore_one "${HS_PERSIST_STATE}.prev" "$HERMES_HOME" 268435456 "Hermes state (previous generation)" || true
     fi
   fi
 fi
 
-# Restore persisted compact workspace files on a fresh sandbox when empty.
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_WORKSPACE" ] \
    && [ -z "$(ls -A "$WORKSPACE" 2>/dev/null)" ]; then
-  if ! check_tar_safe "$HS_PERSIST_WORKSPACE" 134217728 2>>"$log"; then
-    echo "warning: ignoring unsafe or unreadable persisted workspace $HS_PERSIST_WORKSPACE (see $log)" >&2
-    set_aside "$HS_PERSIST_WORKSPACE"
-  else
-    echo "Restoring persisted workspace from $HS_PERSIST_WORKSPACE ..."
-    if tar -xzf "$HS_PERSIST_WORKSPACE" -C "$WORKSPACE" --no-same-owner --no-same-permissions >>"$log" 2>&1; then
-      echo "Restored persisted workspace."
-    else
-      echo "warning: failed to restore $HS_PERSIST_WORKSPACE (see $log)" >&2
-      set_aside "$HS_PERSIST_WORKSPACE"
-    fi
-  fi
+  echo "Restoring persisted workspace from $HS_PERSIST_WORKSPACE ..."
+  restore_one "$HS_PERSIST_WORKSPACE" "$WORKSPACE" 134217728 "workspace" || true
 fi
 
 echo "Hermes state directory ready: $HERMES_HOME"

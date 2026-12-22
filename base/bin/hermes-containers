@@ -15,14 +15,12 @@
 #               Chromium Headless Shell (with its own sandbox ON via seccomp) or
 #               Lightpanda on DHI Debian 13, throwaway tmpfs profile, zero Hermes
 #               files. Serves DevTools (CDP) to hs-hermes (172.30.0.10) only.
-#   hs-<name>   Optional pluggable sidecars from /etc/hermes-signal/sidecars.d/
-#               and /var/lib/hermes-signal/sidecars.d/.
+#   hs-<name>   Optional mixin-provided sidecars from /etc/hermes-signal/sidecars.d/.
 #
 #   hermes-containers up            (re)create and start active containers
 #   hermes-containers ensure        start them if they are not running
 #   hermes-containers run-hermes …  attach a session to Hermes (called by `hermes`)
 #   hermes-containers status | logs [role] | restart [role|all] | shell [role]
-#   hermes-containers reconcile-sidecar <name> | remove-sidecar <name>
 #   hermes-containers down | check | upgrade
 set -uo pipefail
 ORIG_PWD="$PWD"
@@ -99,33 +97,74 @@ proxy_ip() {
   fi
 }
 
-# The containers may talk to each other and to the sandbox egress proxy, and to
-# nothing else: not the internet directly, not the sandbox's own services.
+# If MCP_GATEWAY_URL points to local mcp-gateway.docker.internal, resolve its
+# IPv4 address and TCP port so hs-hermes can reach it directly under the firewall.
+local_mcp_target() {
+  local url="${MCP_GATEWAY_URL:-}" hostport host port ip
+  [ -n "$url" ] || return 1
+  hostport="${url#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+  host="${hostport%:*}"
+  [ "$host" = "mcp-gateway.docker.internal" ] || return 1
+  if [[ "$hostport" == *:* ]]; then
+    port="${hostport##*:}"
+  elif [[ "$url" == https://* ]]; then
+    port=443
+  else
+    port=80
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || return 1
+  ip="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1; exit}')"
+  [ -n "$ip" ] || ip="$(proxy_ip 2>/dev/null || true)"
+  [ -n "$ip" ] || return 1
+  printf '%s %s\n' "$ip" "$port"
+}
+
+# Atomically install or refresh egress firewall rules via iptables-restore
+# (--noflush) so live HS-FWD / HS-IN chains are NEVER flushed empty while
+# containers are running. Also drops IPv6 on the hs-net bridge if ip6tables exists.
 apply_firewall() {
-  local gw port
+  local gw port mcp_rule="" mcp_ip="" mcp_port="" br_if=""
   gw="$(proxy_ip)" || die "cannot resolve egress proxy host '$(proxy_host)'; refusing to start without egress rules"
   port="$(proxy_port)"
   [ -n "$gw" ] || die "cannot determine the egress proxy address; refusing to start without egress rules"
+  if read -r mcp_ip mcp_port < <(local_mcp_target 2>/dev/null); then
+    mcp_rule="-A HS-FWD -s $HS_HERMES_IP/32 -d $mcp_ip -p tcp --dport $mcp_port -j RETURN"
+  fi
+  br_if="$(docker network inspect -f 'br-{{slice .Id 0 12}}' "$NET" 2>/dev/null || true)"
+
   as_root sh -ec "
-    iptables -N HS-FWD 2>/dev/null || true
-    iptables -F HS-FWD
-    iptables -A HS-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    iptables -A HS-FWD -d $SUBNET -j RETURN
-    iptables -A HS-FWD -d $gw -p tcp --dport $port -j RETURN
-    iptables -A HS-FWD -j DROP
+    iptables-restore --noflush <<'RULES'
+*filter
+:HS-FWD - [0:0]
+:HS-IN - [0:0]
+-F HS-FWD
+-A HS-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A HS-FWD -d $SUBNET -j RETURN
+-A HS-FWD -d $gw -p tcp --dport $port -j RETURN
+${mcp_rule}
+-A HS-FWD -j DROP
+-F HS-IN
+-A HS-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A HS-IN -j DROP
+COMMIT
+RULES
     iptables -C DOCKER-USER -s $SUBNET -j HS-FWD 2>/dev/null || iptables -I DOCKER-USER 1 -s $SUBNET -j HS-FWD
-    iptables -N HS-IN 2>/dev/null || true
-    iptables -F HS-IN
-    iptables -A HS-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    iptables -A HS-IN -j DROP
     iptables -C INPUT -s $SUBNET -j HS-IN 2>/dev/null || iptables -I INPUT 1 -s $SUBNET -j HS-IN
-    # Fail closed on IPv6 forwarding/input from Docker bridges if ip6tables exists.
-    if command -v ip6tables >/dev/null 2>&1; then
-      ip6tables -N HS-FWD6 2>/dev/null || true
-      ip6tables -F HS-FWD6
-      ip6tables -A HS-FWD6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-      ip6tables -A HS-FWD6 -j DROP
-      ip6tables -C DOCKER-USER -j HS-FWD6 2>/dev/null || ip6tables -I DOCKER-USER 1 -j HS-FWD6 2>/dev/null || true
+    if command -v ip6tables-restore >/dev/null 2>&1 && [ -n \"$br_if\" ]; then
+      ip6tables-restore --noflush <<'RULES6' 2>/dev/null || true
+*filter
+:HS-FWD6 - [0:0]
+:HS-IN6 - [0:0]
+-F HS-FWD6
+-A HS-FWD6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A HS-FWD6 -j DROP
+-F HS-IN6
+-A HS-IN6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A HS-IN6 -j DROP
+COMMIT
+RULES6
+      ip6tables -C DOCKER-USER -i \"$br_if\" -j HS-FWD6 2>/dev/null || ip6tables -I DOCKER-USER 1 -i \"$br_if\" -j HS-FWD6 2>/dev/null || true
+      ip6tables -C INPUT -i \"$br_if\" -j HS-IN6 2>/dev/null || ip6tables -I INPUT 1 -i \"$br_if\" -j HS-IN6 2>/dev/null || true
     fi
   " || die "could not install the egress firewall rules; refusing to start without them"
 }
@@ -147,7 +186,7 @@ ensure_network() {
 pass_env() { local v; for v in "$@"; do [ -n "${!v+x}" ] && printf -- '-e\n%s\n' "$v"; done; }
 
 common_flags() {
-  local gw base_no sc sc_list="" n
+  local gw base_no sc sc_list="" mcp_no="" mcp_ip="" mcp_port="" n
   gw="$(proxy_ip)" || die "cannot resolve egress proxy host"
   while IFS= read -r n; do
     [ -n "$n" ] && sc_list="${sc_list:+$sc_list,}$n"
@@ -160,10 +199,14 @@ common_flags() {
     --read-only \
     -v "$CA:$CA:ro" \
     -e "SSL_CERT_FILE=$CA" -e "REQUESTS_CA_BUNDLE=$CA" -e "CURL_CA_BUNDLE=$CA" -e "NODE_EXTRA_CA_CERTS=$CA"
+  if read -r mcp_ip mcp_port < <(local_mcp_target 2>/dev/null); then
+    printf '%s\n' --add-host "mcp-gateway.docker.internal:$mcp_ip"
+    mcp_no=",mcp-gateway.docker.internal"
+  fi
   pass_env HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NODE_USE_ENV_PROXY JAVA_TOOL_OPTIONS
   # Names the proxy must not be used for: the other containers, sidecars, and the gateway.
   base_no="${NO_PROXY:-localhost,127.0.0.1}"
-  sc="${base_no},signal,hermes,browser,$HS_HERMES_IP,$HS_SIGNAL_IP,$HS_BROWSER_IP${sc_list:+,$sc_list},gateway.docker.internal"
+  sc="${base_no},signal,hermes,browser,$HS_HERMES_IP,$HS_SIGNAL_IP,$HS_BROWSER_IP${sc_list:+,$sc_list}${mcp_no},gateway.docker.internal"
   printf -- '-e\nNO_PROXY=%s\n-e\nno_proxy=%s\n' "$sc" "$sc"
 }
 
@@ -321,6 +364,7 @@ create_hermes() {
   [ -d "$WORKSPACE" ] && extra+=(-v "$WORKSPACE:$WORKSPACE" -w "$WORKSPACE")
   [ -d /usr/share/docker-managed ] && extra+=(-v /usr/share/docker-managed:/usr/share/docker-managed:ro)
   [ -f "$HOME/AGENTS.md" ] && extra+=(-v "$HOME/AGENTS.md:$HOME/AGENTS.md:ro")
+  [ -d "$HOME/kits-agent-context" ] && extra+=(-v "$HOME/kits-agent-context:$HOME/kits-agent-context:ro")
   # Share the host sandbox's statically linked GitHub CLI read-only when present.
   [ -x /usr/bin/gh ] && extra+=(-v /usr/bin/gh:/usr/local/bin/gh:ro)
   # Wire configured sidecar envs, shims, and per-sidecar bearer tokens into hs-hermes.
@@ -346,7 +390,8 @@ create_hermes() {
   done < <(sidecar_names)
   mapfile -t -O "${#extra[@]}" extra < <(pass_env \
     HERMES_KIT_AUTOUPDATE HERMES_KIT_AUTOUPDATE_TIME HERMES_KIT_AUTOUPDATE_TZ \
-    HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF)
+    HERMES_KIT_SKILLS_REPO HERMES_KIT_SKILLS_REF \
+    MCP_GATEWAY_URL MCP_SENTINEL_TOKEN_NAME)
   # Forward sbx proxy credential placeholders (only placeholder values, never raw keys).
   for v in GH_TOKEN GITHUB_TOKEN DOCKER_INFERENCE_TOKEN \
            OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_GENERATIVE_AI_API_KEY; do
@@ -501,50 +546,6 @@ cmd_up() {
   else
     wait_hermes_ready && echo "containers up: $HS_SIGNAL_CTR, $HS_HERMES_CTR (browser disabled)${sc_note}"
   fi
-}
-
-# Reconcile a single sidecar + hs-hermes without touching hs-signal or hs-browser.
-cmd_reconcile_sidecar() {
-  local name="${1:-}" himg ctr
-  [ -n "$name" ] || die "usage: reconcile-sidecar <name>"
-  sidecar_check_conflicts || die "conflicting sidecar configuration"
-  sidecar_load "$name" || die "invalid sidecar config for $name"
-  himg="$(image_ref hermes)"
-  [ -n "$himg" ] || die "no HERMES_IMAGE reference in $IMAGES_FILE"
-  wait_engine
-  ensure_network
-  apply_firewall
-  if ! docker image inspect "$SC_IMAGE" >/dev/null 2>&1; then
-    say "pulling sidecar $name image ($SC_IMAGE) ..."
-    docker pull -q "$SC_IMAGE" >/dev/null || die "could not pull sidecar image $SC_IMAGE"
-  fi
-  ctr="$(sidecar_ctr "$name")"
-  docker rm -f "$ctr" >/dev/null 2>&1 || true
-  create_sidecar "$name" || die "could not create sidecar container $ctr"
-  docker start "$ctr" >/dev/null || die "could not start sidecar container $ctr"
-  # Recreate only hs-hermes so updated NO_PROXY, HERMES_ENV, and CLI shims attach.
-  docker rm -f "$HS_HERMES_CTR" >/dev/null 2>&1 || true
-  create_hermes "$himg" || die "could not recreate $HS_HERMES_CTR"
-  docker start "$HS_HERMES_CTR" >/dev/null || die "could not start $HS_HERMES_CTR"
-  wait_hermes_ready && echo "sidecar reconciled: $ctr (+ $HS_HERMES_CTR)"
-}
-
-cmd_remove_sidecar() {
-  local name="${1:-}" himg ctr
-  [ -n "$name" ] || die "usage: remove-sidecar <name>"
-  sidecar_valid_name "$name" || die "invalid sidecar name '$name'"
-  himg="$(image_ref hermes)"
-  wait_engine
-  ctr="$(sidecar_ctr "$name")"
-  docker rm -f "$ctr" >/dev/null 2>&1 || true
-  as_root rm -f "$HS_SIDECAR_TOKEN_DIR/$name" 2>/dev/null || true
-  if [ -n "$himg" ] && exists "$HS_HERMES_CTR"; then
-    docker rm -f "$HS_HERMES_CTR" >/dev/null 2>&1 || true
-    create_hermes "$himg" || die "could not recreate $HS_HERMES_CTR"
-    docker start "$HS_HERMES_CTR" >/dev/null || die "could not start $HS_HERMES_CTR"
-    wait_hermes_ready || true
-  fi
-  echo "sidecar removed: $ctr"
 }
 
 cmd_ensure() {
@@ -813,7 +814,5 @@ case "${1:-status}" in
   shell)             shift; cmd_shell "$@" ;;
   check)             cmd_check ;;
   upgrade)           lock_up; _HS_LOCK_HELD=1; cmd_upgrade ;;
-  reconcile-sidecar) shift; lock_up; _HS_LOCK_HELD=1; cmd_reconcile_sidecar "$@" ;;
-  remove-sidecar)    shift; lock_up; _HS_LOCK_HELD=1; cmd_remove_sidecar "$@" ;;
-  *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 38; exit 2 ;;
+  *) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//' | head -n 36; exit 2 ;;
 esac

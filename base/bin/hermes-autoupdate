@@ -136,6 +136,15 @@ repo_of_ref() {
   printf '%s' "${r%:*}"
 }
 
+safe_auto_save() {
+  persist_vol_mounted || return 0
+  if [ -s "$HS_RESTORE_FAILED_FILE" ]; then
+    log "skipping automatic save: previous restore failed (inspect $HS_RESTORE_FAILED_FILE and run 'hermes-signal save' manually once resolved)"
+    return 0
+  fi
+  /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null
+}
+
 # Send a short operational notice to the operator on Signal via hs-signal's
 # loopback JSON-RPC endpoint (works in both note-to-self and all modes).
 notify_operator_signal() {
@@ -185,7 +194,7 @@ check_root_workload_update() {
     return 0
   fi
 
-  persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+  safe_auto_save || true
   msg="[hermes-signal] A newer root sandbox image (sbx/shell DHI base) is available (${cur_d:7:12} -> ${new_d:7:12}).
 Your container images (Hermes, Signal, Browser) auto-update in place, but updating the root VM requires recreating the sandbox:
   sbx --cloud stop <name> && sbx --cloud rm <name> && sbx --cloud run ...
@@ -199,6 +208,11 @@ Your container images (Hermes, Signal, Browser) auto-update in place, but updati
 }
 
 run_update() {
+  exec 6>"$HS_UPDATE_RUN_LOCK"
+  if ! flock -n 6; then
+    log "another update cycle is already running; skipping"
+    return 0
+  fi
   rotate_log
   if ! docker info >/dev/null 2>&1; then
     log "Docker engine not reachable; skipping"
@@ -237,7 +251,7 @@ run_update() {
     log "all container images are up to date (${roles[*]})"
   else
     log "newer container images available (${changed[*]}); saving state and upgrading"
-    persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+    safe_auto_save || true
     /opt/hermes-signal/bin/hermes-containers upgrade 2>&1 | log_stream
     rc=${PIPESTATUS[0]}
     if [ "$rc" -eq 0 ]; then
@@ -282,13 +296,13 @@ if ! flock -n 7; then
   exit 0
 fi
 echo "$$" > "$HS_AUTOUPDATE_PID"
-trap 'persist_vol_mounted && /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+trap 'safe_auto_save || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
 
 if [ "$AUTOUPDATE_ENABLED" = 0 ]; then
   log "auto-update disabled (autoUpdate=false); keeping periodic cloud-volume persistence active"
   while :; do
-    if persist_vol_mounted && [ -d "$HERMES_HOME" ]; then
-      /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null || true
+    if [ -d "$HERMES_HOME" ]; then
+      safe_auto_save || true
     fi
     sleep 1800 & wait $!
   done
@@ -311,8 +325,8 @@ while :; do
   now="$(date +%s)"
   # Periodically sync compact Hermes state to the cloud volume so skills,
   # cron, memories, scripts, and config survive recreates.
-  if persist_vol_mounted && [ $(( now - last_save )) -ge 1800 ] && [ -d "$HERMES_HOME" ]; then
-    /opt/hermes-signal/bin/hermes-signal save --quiet 2>/dev/null && last_save="$now" || true
+  if [ $(( now - last_save )) -ge 1800 ] && [ -d "$HERMES_HOME" ]; then
+    safe_auto_save && last_save="$now" || true
   fi
   if [ "$next" -gt "$now" ]; then
     rem=$(( next - now ))

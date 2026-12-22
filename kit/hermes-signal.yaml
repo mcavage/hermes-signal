@@ -185,7 +185,7 @@ capabilities:
           # Proxy and credential placeholder vars are listed explicitly: hook env
           # is deny-by-default and the containers get their egress/auth settings
           # from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE]
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE, MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
           description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1
@@ -217,17 +217,18 @@ capabilities:
           `/opt/hermes-agent`. Your state lives in `~/.hermes` (config, `.env`,
           skills, memories, cron, DBs) and working files in `~/workspace`. On
           cloud sandboxes with a persistent volume attached, the host admin
-          plane automatically snapshots `~/.hermes` and compact `~/workspace`
-          files (excluding `node_modules`, `.venv`, `__pycache__`, `.cache`) to
-          `/var/lib/hermes-signal` (invisible from inside `hs-hermes` by
-          design) every 30 minutes and on stop/rotate — even when
-          `autoUpdate=false` — and records the last snapshot timestamp and
-          workspace status in `~/.hermes/.last-save.json`. `~/.cache`,
-          `~/.local`, and `~/.config` are local container volumes only.
-        - **Pluggable CLI sidecars:** Sidecars exposed as CLI shims (e.g.
-          `gog`) run in their own container via HTTP (`hs-cli-shim`) — stdout
-          and stderr are buffered until completion, there is no PTY, and file
-          paths refer to the sidecar's filesystem rather than `~/workspace`.
+          plane takes consistent SQLite snapshots of `~/.hermes` and archives
+          compact `~/workspace` files (excluding `node_modules`, `.venv`,
+          `__pycache__`, `.cache`, symlinks) to `/var/lib/hermes-signal` every
+          30 minutes — even when `autoUpdate=false` — and records the last
+          snapshot timestamp and workspace status in `~/.hermes/.last-save.json`.
+          `~/.cache`, `~/.local`, and `~/.config` are local container volumes.
+        - **MCP servers & sidecars:** Any MCP servers attached to this sandbox
+          via Docker Sandboxes (`--static-mcp` or the Cloud Console) are
+          automatically wired into `~/.hermes/config.yaml` under
+          `mcp_servers.mcp-gateway`. Mixin-provided CLI sidecars (e.g. `gog`)
+          run in isolated containers via `hs-cli-shim` (buffered output, no
+          PTY, sidecar-local paths).
         - **Updates & gateway:** The admin plane checks daily at 00:30 Pacific
           (configurable via `autoUpdateTime`/`autoUpdateTz`) for updated
           container images (and notifies the operator on Signal if the root VM

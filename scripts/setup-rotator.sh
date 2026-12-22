@@ -18,6 +18,7 @@
 #   --kit REF               Kit reference (default: mcavage/hermes-signal:latest)
 #   --kit-arg KEY=VAL       Kit arg to preserve on recreate (repeatable)
 #   --allow-network HOST    Extra host[:port] to allow on the recreated sandbox (repeatable)
+#   --static-mcp SERVER     Cloud MCP server(s) to preserve on recreate (repeatable or comma-separated)
 #   --schedule-name NAME    Schedule name (default: rotate-<name>)
 #   --time HH:MM            Daily rotation time in 24h format (default: 01:00;
 #                           set 30 min after hermes-signal.autoUpdateTime)
@@ -40,11 +41,12 @@ SCHEDULE_NAME=""
 ROTATE_TIME="01:00"
 CRON_EXPR=""
 TIMEZONE="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
-# Pin rotator script to the current local git commit SHA when run from a checkout
-# so scheduled runs with your Docker PAT don't execute unreviewed floating main.
+# Pin rotator script to this repo's exact git commit SHA when run from a
+# hermes-signal checkout so scheduled runs never pull an unrelated repo's SHA.
 if [ -n "${ROTATE_SCRIPT_REF:-}" ]; then
   SCRIPT_REF="$ROTATE_SCRIPT_REF"
-elif git rev-parse --verify HEAD >/dev/null 2>&1; then
+elif git rev-parse --verify HEAD >/dev/null 2>&1 \
+     && git remote get-url origin 2>/dev/null | grep -q 'hermes-signal'; then
   SCRIPT_REF="$(git rev-parse HEAD)"
 else
   SCRIPT_REF="main"
@@ -53,6 +55,7 @@ DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()
 ALLOW_NETWORK=()
+STATIC_MCP=()
 DETECTED_USER_SRC=""
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
@@ -167,6 +170,7 @@ while [ "$#" -gt 0 ]; do
     --kit)           SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
     --kit-arg)       KIT_ARGS+=("${2:?--kit-arg requires KEY=VAL}"); shift 2 ;;
     --allow-network) ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
+    --static-mcp)    STATIC_MCP+=("${2:?--static-mcp requires server name(s)}"); shift 2 ;;
     --schedule-name) SCHEDULE_NAME="${2:?--schedule-name requires a value}"; shift 2 ;;
     --time)          ROTATE_TIME="${2:?--time requires HH:MM}"; shift 2 ;;
     --cron)          CRON_EXPR="${2:?--cron requires a 5-field cron expression}"; shift 2 ;;
@@ -263,6 +267,9 @@ trap 'rm -f "$envfile"' EXIT
   fi
   if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
     printf 'SANDBOX_ALLOW_NETWORK=%s\n' "${ALLOW_NETWORK[*]}"
+  fi
+  if [ "${#STATIC_MCP[@]}" -gt 0 ]; then
+    printf 'SANDBOX_STATIC_MCP=%s\n' "${STATIC_MCP[*]}"
   fi
 } > "$envfile"
 

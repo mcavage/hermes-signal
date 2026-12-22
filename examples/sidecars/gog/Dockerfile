@@ -44,6 +44,7 @@ COPY --chmod=0755 examples/sidecars/gog/entrypoint.sh /opt/cli-bridge/entrypoint
 
 ENV CLI_BIN=/usr/local/bin/gog \
     CLI_PORT=8080 \
+    CLI_ALLOW_SUBCOMMANDS=gmail,calendar,drive,docs,sheets,slides,contacts,tasks \
     CLI_DENY_SUBCOMMANDS=auth \
     GOG_HOME=/data \
     GOG_KEYRING_BACKEND=file \

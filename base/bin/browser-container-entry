@@ -6,7 +6,6 @@
 # ~10 MB instead of ~250+ MB when unused.
 set -uo pipefail
 export HS_BROWSER_MANAGED=1
-export HS_BROWSER_TOOLS="${HS_BROWSER_TOOLS:-/opt/hermes-tools}"
 export HS_BROWSER_IDLE_SECS="${HS_BROWSER_IDLE_SECS:-300}"
 export HOME="${HOME:-/tmp}"
 

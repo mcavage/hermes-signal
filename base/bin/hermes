@@ -30,7 +30,12 @@ fi
 
 if [ "${1:-}" = "update" ]; then
   echo "Hermes is packaged on Docker Hardened Images here (read-only /opt/hermes-agent)."
-  echo "Updates run automatically every day at ${HERMES_KIT_AUTOUPDATE_TIME:-00:30} (${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}) via hermes-autoupdate."
+  case "${HERMES_KIT_AUTOUPDATE:-true}" in
+    false|0|no|off)
+      echo "Automatic updates are disabled (autoUpdate=false)." ;;
+    *)
+      echo "Updates run automatically every day at ${HERMES_KIT_AUTOUPDATE_TIME:-00:30} (${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}) via hermes-autoupdate." ;;
+  esac
   echo "To update now, run from the sandbox admin shell: hermes-signal update"
   exit 0
 fi

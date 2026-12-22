@@ -45,8 +45,11 @@ jobs:
             base/bin/hermes-services \
             base/bin/hermes-signal \
             base/bin/hermes-signal-lib \
+            base/bin/hermes-skills-sync \
             base/bin/browser-container-entry \
             base/bin/lightpanda-container-entry \
+            base/bin/signal-cli-run \
+            base/bin/signal-container-account \
             base/bin/signal-container-entry \
             scripts/setup-cloud.sh \
             scripts/setup-rotator.sh \

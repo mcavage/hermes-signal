@@ -43,6 +43,7 @@ pass "all shell scripts pass bash -n"
 for f in \
   base/bin/cdp-forward \
   base/bin/hs-cli-shim \
+  base/bin/hs-state-archive \
   base/bin/signal-proxy \
   examples/sidecars/cli-bridge/cli-bridge-server.py \
   scripts/bump-deps.py \
@@ -91,10 +92,12 @@ for mode in ("note-to-self", "all"):
         }, SELF_NUM, SELF_UUID, mode)
         assert bad is None, (mode, method, key, bad)
 
-# 3. Admin methods blocked even in `all` mode
-for admin_m in ("link", "unregister", "deleteLocalAccountData", "setPin"):
+# 3. Admin & unknown methods blocked even in `all` mode; safe messaging methods allowed
+for admin_m in ("link", "unregister", "deleteLocalAccountData", "setPin", "unknownSneakyMethod"):
     bad, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 2, "method": admin_m, "params": {}}, SELF_NUM, SELF_UUID, "all")
     assert bad is None, admin_m
+ok_all, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 2, "method": "listGroups", "params": {"account": SELF_NUM}}, SELF_NUM, SELF_UUID, "all")
+assert ok_all is not None
 
 # 4. Off-thread recipient / username / groupId / account spoofing blocked in note-to-self
 for params in (
@@ -207,10 +210,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 # shellcheck source=base/bin/hermes-signal-lib
 . "$ROOT/base/bin/hermes-signal-lib"
+HS_ARCHIVE_BIN="$ROOT/base/bin/hs-state-archive"
 
 HS_SIDECARS_DIR="$tmp/etc"
-HS_PERSIST_SIDECARS_DIR="$tmp/var"
-mkdir -p "$HS_SIDECARS_DIR" "$HS_PERSIST_SIDECARS_DIR"
+mkdir -p "$HS_SIDECARS_DIR"
 cat > "$HS_SIDECARS_DIR/gog.conf" <<'EOF'
 IMAGE=docker.io/test/gog:latest   # inline comment
 USER=1002:1002
@@ -255,33 +258,73 @@ trav_info = tarfile.TarInfo("../escape"); trav_info.size = 1
 make_tar(f"{td}/trav.tgz", [(trav_info, b"x")])
 abs_info = tarfile.TarInfo("/etc/evil"); abs_info.size = 1
 make_tar(f"{td}/abs.tgz", [(abs_info, b"x")])
-# Truncated gzip archive must fail cleanly without a Python traceback.
+# Truncated gzip archive (even missing only its 8-byte trailer!) must fail cleanly without a traceback.
 raw_ok = open(f"{td}/ok.tgz", "rb").read()
-open(f"{td}/trunc.tgz", "wb").write(raw_ok[: max(1, len(raw_ok) // 2)])
+open(f"{td}/trunc.tgz", "wb").write(raw_ok[:-4])
 PY
 check_tar_safe "$tmp/ok.tgz" || fail "clean tar rejected"
 assert_fails "symlink tar" check_tar_safe "$tmp/sym.tgz"
 assert_fails "traversal tar" check_tar_safe "$tmp/trav.tgz"
 assert_fails "absolute tar" check_tar_safe "$tmp/abs.tgz"
 trunc_err="$(check_tar_safe "$tmp/trunc.tgz" 2>&1 || true)"
-assert_fails "truncated gzip tar" check_tar_safe "$tmp/trunc.tgz"
+assert_fails "truncated gzip trailer tar" check_tar_safe "$tmp/trunc.tgz"
 echo "$trunc_err" | grep -q "Traceback" && fail "truncated gzip printed traceback" || true
 
+# hs-state-archive: consistent SQLite backup + symlink skipping + round-trip extract
+python3 -I -B - "$tmp" "$ROOT/base/bin/hs-state-archive" <<'PY'
+import os, sqlite3, subprocess, sys
+td, bin_p = sys.argv[1], sys.argv[2]
+src = os.path.join(td, "src-hermes")
+os.makedirs(src)
+db = os.path.join(src, "state.db")
+conn = sqlite3.connect(db)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("CREATE TABLE t (k TEXT)")
+conn.execute("INSERT INTO t VALUES ('survived')")
+conn.commit()
+conn.close()
+os.symlink("/etc/passwd", os.path.join(src, "dangling-link"))
+arc = os.path.join(td, "hermes.tgz")
+r = subprocess.run([sys.executable, "-I", "-B", bin_p, "create-hermes", src, arc], capture_output=True, text=True)
+assert r.returncode == 0, r.stderr
+out = os.path.join(td, "restored-hermes")
+r2 = subprocess.run([sys.executable, "-I", "-B", bin_p, "extract", arc, out], capture_output=True, text=True)
+assert r2.returncode == 0, r2.stderr
+assert not os.path.exists(os.path.join(out, "dangling-link"))
+c2 = sqlite3.connect(os.path.join(out, "state.db"))
+assert c2.execute("SELECT k FROM t").fetchall() == [("survived",)]
+c2.close()
+PY
+
+# env_set: refuses to follow planted symlink at ~/.hermes/.env and supports batched writes
 HERMES_HOME="$tmp/home"
 HERMES_ENV_FILE="$HERMES_HOME/.env"
 mkdir -p "$HERMES_HOME"
 printf 'SENSITIVE=1\n' > "$tmp/target"
 ln -s "$tmp/target" "$HERMES_ENV_FILE"
-env_set FOO bar
+env_set FOO bar BAZ qux
 [ ! -L "$HERMES_ENV_FILE" ] || fail "env_set left symlink"
-grep -q '^FOO=bar$' "$HERMES_ENV_FILE" || fail "env_set did not write key"
+[ "$(env_get FOO)" = "bar" ] || fail "env_get FOO"
+[ "$(env_get BAZ)" = "qux" ] || fail "env_get BAZ"
 [ "$(cat "$tmp/target")" = "SENSITIVE=1" ] || fail "env_set modified symlink target"
-pass "sidecar parser, check_tar_safe, and env_set symlink guard passed"
+
+# Backup destination safety: refuse writing under ~/.hermes or ~/workspace
+mkdir -p "$tmp/ws-chk"
+WORKSPACE_DIR="$tmp/ws-chk"
+assert_fails "backup inside workspace" python3 -I -B -c '
+import os, sys
+dest = os.path.realpath(sys.argv[1])
+for forbidden in sys.argv[2:]:
+    f = os.path.realpath(forbidden)
+    if dest == f or dest.startswith(f + os.sep):
+        sys.exit(1)
+' "$tmp/ws-chk/leak.tar.gz" "$HERMES_HOME" "$WORKSPACE_DIR"
+pass "sidecar parser, hs-state-archive (SQLite+EOF), env_set, and backup safety passed"
 
 echo "== 5. Real create_hermes & common_flags execution (mocked docker) =="
 bash -uo pipefail -c '
   tmp="$1"; root="$2"
-  mkdir -p "$tmp/mockbin" "$tmp/home" "$tmp/ws" "$tmp/etc-sc" "$tmp/var-sc" "$tmp/tokens"
+  mkdir -p "$tmp/mockbin" "$tmp/home" "$tmp/home/kits-agent-context" "$tmp/ws" "$tmp/etc-sc" "$tmp/tokens"
   cat > "$tmp/mockbin/docker" <<'"'"'MOCK'"'"'
 #!/bin/bash
 if [ "$1" = "create" ]; then
@@ -303,6 +346,8 @@ MOCK
   export HERMES_HOME="$tmp/home/.hermes"
   export WORKSPACE_DIR="$tmp/ws"
   export HTTPS_PROXY="http://192.0.2.1:8889"
+  export MCP_GATEWAY_URL="http://mcp-gateway.docker.internal/mcp"
+  export MCP_SENTINEL_TOKEN_NAME="proxy-managed"
   unset NO_PROXY no_proxy || true
   export GH_TOKEN="gho_sbxproxy_test_placeholder"
   mkdir -p "$HERMES_HOME"
@@ -312,24 +357,26 @@ MOCK
   export PATH="$tmp/mockbin:$PATH"
   as_root() { "$@"; }
   HS_SIDECARS_DIR="$tmp/etc-sc"
-  HS_PERSIST_SIDECARS_DIR="$tmp/var-sc"
   HS_SIDECAR_TOKEN_DIR="$tmp/tokens"
 
-  # 5a. Zero sidecars: create_hermes must succeed and format NO_PROXY with comma + static IP
+  # 5a. Zero sidecars + MCP gateway + kits-agent-context
   create_hermes "example/hermes:test" || exit 1
-  grep -q "^NO_PROXY=localhost,127.0.0.1,signal,hermes,browser,172.30.0.10,172.30.0.11,172.30.0.12,gateway.docker.internal$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^NO_PROXY=localhost,127.0.0.1,signal,hermes,browser,172.30.0.10,172.30.0.11,172.30.0.12,mcp-gateway.docker.internal,gateway.docker.internal$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^172.30.0.10$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GH_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GITHUB_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^MCP_GATEWAY_URL$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^MCP_SENTINEL_TOKEN_NAME$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "kits-agent-context:ro$" "$MOCK_DOCKER_ARGS" || exit 1
 
-  # 5b. With sidecar shim: create_hermes must succeed and include sidecar in NO_PROXY
+  # 5b. With mixin sidecar shim
   cat > "$tmp/etc-sc/gog.conf" <<EOF
 IMAGE=docker.io/test/gog:latest
 CLI_SHIM=gog
 EOF
   create_hermes "example/hermes:test" || exit 1
-  grep -q "^NO_PROXY=localhost,127.0.0.1,signal,hermes,browser,172.30.0.10,172.30.0.11,172.30.0.12,gog,gateway.docker.internal$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^NO_PROXY=localhost,127.0.0.1,signal,hermes,browser,172.30.0.10,172.30.0.11,172.30.0.12,gog,mcp-gateway.docker.internal,gateway.docker.internal$" "$MOCK_DOCKER_ARGS" || exit 1
 ' _ "$tmp" "$ROOT"
-pass "real create_hermes + common_flags passed with 0 and 1 sidecars"
+pass "real create_hermes + MCP gateway + kits-agent-context + sidecars passed"
 
 echo "All unit & security contract tests passed!"

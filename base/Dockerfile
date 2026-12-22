@@ -25,7 +25,7 @@ RUN apt-get update \
  && chmod 0700 /home/agent/.hermes
 
 COPY --chmod=0755 bin/hermes bin/hermes-autoupdate bin/hermes-bootstrap bin/hermes-containers bin/hermes-services \
-     bin/hermes-signal bin/hermes-signal-lib bin/hs-cli-shim /opt/hermes-signal/bin/
+     bin/hermes-signal bin/hermes-signal-lib bin/hs-cli-shim bin/hs-state-archive /opt/hermes-signal/bin/
 COPY etc/profile.sh etc/seccomp-chromium.json /etc/hermes-signal/
 RUN mkdir -p /etc/hermes-signal/sidecars.d
 # Where docker/inference's Hermes adapter looks for Python (see the file).

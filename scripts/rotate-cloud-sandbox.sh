@@ -36,6 +36,7 @@ SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"
 SANDBOX_KIT_ARGS="${SANDBOX_KIT_ARGS:-}"
 SANDBOX_ALLOW_NETWORK="${SANDBOX_ALLOW_NETWORK:-}"
+SANDBOX_STATIC_MCP="${SANDBOX_STATIC_MCP:-}"
 FORCE_ROTATE="${FORCE_ROTATE:-0}"
 ALLOW_EPHEMERAL_ROTATE="${ALLOW_EPHEMERAL_ROTATE:-0}"
 
@@ -212,15 +213,23 @@ if [ -n "$SANDBOX_ALLOW_NETWORK" ]; then
     [ -n "$host" ] && args+=(--allow-network "$host")
   done < <(split_list "$SANDBOX_ALLOW_NETWORK")
 fi
+if [ -n "$SANDBOX_STATIC_MCP" ]; then
+  while IFS= read -r srv; do
+    [ -n "$srv" ] && args+=(--static-mcp "$srv")
+  done < <(split_list "$SANDBOX_STATIC_MCP")
+fi
 args+=("$SANDBOX_KIT")
 
 log "creating fresh sandbox: sbx ${args[*]}"
 sbx "${args[@]}"
 
-# 5. Wait for containers to come up and verify the new sandbox is reachable.
+# 5. Wait for containers to come up and verify the new sandbox is reachable and updated.
 log "waiting for containers inside recreated $SANDBOX_NAME ..."
 sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure \
   || die "recreated sandbox '$SANDBOX_NAME' failed container startup"
 new_wref="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' 2>/dev/null || true)"
 [ -n "$new_wref" ] || die "could not verify WORKLOAD_IMAGE on recreated sandbox '$SANDBOX_NAME'"
+if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [[ "$new_wref" == *"$cur_d" ]]; then
+  die "recreated sandbox '$SANDBOX_NAME' still reports old WORKLOAD_IMAGE ($new_wref)"
+fi
 log "rotation complete: $SANDBOX_NAME is up ($new_wref)"

@@ -31,11 +31,14 @@ HS_LOCAL_STATE_DIR=/var/lib/hermes-signal-state
 HS_AUTOUPDATE_DIR=/var/lib/hermes-signal-state/autoupdate
 HS_AUTOUPDATE_PID=/tmp/hermes-autoupdate.pid
 HS_AUTOUPDATE_LOCK=/tmp/hermes-autoupdate.lock
+HS_UPDATE_RUN_LOCK=/tmp/hermes-update-run.lock
 HS_SAVE_LOCK=/tmp/hermes-state-save.lock
+HS_ENV_LOCK=/tmp/hermes-env.lock
 HS_ROOT_UPDATE_FILE=/var/lib/hermes-signal-state/root-update-available
 HS_ROOT_NOTIFIED_FILE=/var/lib/hermes-signal-state/root-update-notified
 HS_BROWSER_STATE_FILE=/var/lib/hermes-signal-state/browser-enabled
 HS_SIGNAL_MODE_FILE=/var/lib/hermes-signal-state/signal-mode
+HS_RESTORE_FAILED_FILE=/var/lib/hermes-signal-state/restore-failed
 HS_SIDECAR_TOKEN_DIR=/var/lib/hermes-signal-state/sidecar-tokens
 
 # Compact Hermes user-state and workspace archives stored on the 89 MB cloud
@@ -45,31 +48,27 @@ HS_PERSIST_STATE=/var/lib/hermes-signal/hermes-state.tar.gz
 HS_PERSIST_WORKSPACE=/var/lib/hermes-signal/hermes-workspace.tar.gz
 HS_PERSIST_META=/var/lib/hermes-signal/last-save.json
 
-# Pluggable sidecar drop-ins (root-owned, never inside ~/.hermes):
-#   /etc/hermes-signal/sidecars.d/*.conf      shipped by sbx mixin kits
-#   /var/lib/hermes-signal/sidecars.d/*.conf  added via `hermes-signal sidecar add` (persisted on cloud volume)
+# Mixin-provided sidecar drop-ins (root-owned, built into sbx mixin kits;
+# never writable by the agent).
 HS_SIDECARS_DIR=/etc/hermes-signal/sidecars.d
-HS_PERSIST_SIDECARS_DIR=/var/lib/hermes-signal/sidecars.d
 HS_PERSIST_SIDECAR_DATA=/var/lib/hermes-signal/sidecars
 
 # Immutable Hermes CLI inside hs-hermes (built on DHI Python 3.14).
 HERMES_REAL_BIN=/opt/hermes-agent/.venv/bin/hermes
+HS_ARCHIVE_BIN="${HS_ARCHIVE_BIN:-/opt/hermes-signal/bin/hs-state-archive}"
 
 host_mem_mb() { awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo 2>/dev/null || echo 4096; }
 persist_vol_mounted() { awk -v p="$HS_PERSIST_DIR" '$5 == p {f=1} END {exit !f}' /proc/self/mountinfo 2>/dev/null; }
 
-# Which browser engine is selected: "chromium" (default), "lightpanda", or "false".
-# Reads HERMES_KIT_BROWSER from the env first, falling back to the persisted
-# setting recorded at sandbox startup (so interactive admin commands match).
 browser_mode() {
   local val="${HERMES_KIT_BROWSER:-}"
   if [ -z "$val" ] && [ -r "$HS_BROWSER_STATE_FILE" ]; then
     val="$(cat "$HS_BROWSER_STATE_FILE" 2>/dev/null || true)"
   fi
   case "${val:-chromium}" in
-    false|0|no|off)              echo "false" ;;
-    lightpanda|lp)               echo "lightpanda" ;;
-    true|1|yes|on|chromium)      echo "chromium" ;;
+    false|0|no|off)         echo "false" ;;
+    lightpanda|lp)          echo "lightpanda" ;;
+    true|1|yes|on|chromium) echo "chromium" ;;
     *)
       echo "hermes-signal: warning: unknown browser mode '$val' (expected chromium|lightpanda|false); defaulting to chromium" >&2
       echo "chromium" ;;
@@ -78,7 +77,6 @@ browser_mode() {
 
 browser_enabled() { [ "$(browser_mode)" != "false" ]; }
 
-# Effective Signal filtering mode: "note-to-self" (default) or "all".
 signal_mode() {
   local val="${HERMES_KIT_SIGNAL_MODE:-}"
   if [ -z "$val" ] && [ -r "$HS_SIGNAL_MODE_FILE" ]; then
@@ -90,59 +88,13 @@ signal_mode() {
   esac
 }
 
-# Validate a gzip tar archive safely before extraction (isolated Python):
-# rejects symlinks, hardlinks, devices/FIFOs, absolute paths, '..' segments,
-# and archives exceeding max uncompressed bytes (default 256 MiB).
+# Validate a gzip tar archive safely through true gzip EOF.
 check_tar_safe() {
   local archive="$1" max_bytes="${2:-268435456}" max_members="${3:-10000}"
-  python3 -I - "$archive" "$max_bytes" "$max_members" <<'PY'
-import posixpath, sys, tarfile
-
-archive = sys.argv[1]
-max_bytes = int(sys.argv[2])
-max_members = int(sys.argv[3])
-total = 0
-count = 0
-
-try:
-    with tarfile.open(archive, "r:gz") as tf:
-        for m in tf:
-            count += 1
-            if count > max_members:
-                sys.stderr.write(f"refusing archive exceeding {max_members} members\n")
-                sys.exit(1)
-            if m.issym() or m.islnk() or m.isdev() or m.isfifo():
-                sys.stderr.write(f"refusing special/link tar member: {m.name!r} (type={m.type!r})\n")
-                sys.exit(1)
-            if not (m.isfile() or m.isdir()):
-                sys.stderr.write(f"refusing unsupported tar member type: {m.name!r}\n")
-                sys.exit(1)
-            raw = m.name
-            if raw.startswith("/") or raw.startswith("\\"):
-                sys.stderr.write(f"refusing absolute path in archive: {raw!r}\n")
-                sys.exit(1)
-            parts = raw.replace("\\", "/").split("/")
-            if ".." in parts:
-                sys.stderr.write(f"refusing traversal path in archive: {raw!r}\n")
-                sys.exit(1)
-            norm = posixpath.normpath(raw)
-            if norm.startswith("/") or norm == ".." or norm.startswith("../"):
-                sys.stderr.write(f"refusing unsafe normalized path in archive: {raw!r}\n")
-                sys.exit(1)
-            if m.size < 0:
-                sys.stderr.write(f"refusing negative size in archive: {raw!r}\n")
-                sys.exit(1)
-            total += m.size
-            if total > max_bytes:
-                sys.stderr.write(f"refusing archive exceeding {max_bytes} uncompressed bytes\n")
-                sys.exit(1)
-except (tarfile.TarError, EOFError, OSError) as exc:
-    sys.stderr.write(f"invalid gzip tar archive {archive!r}: {exc}\n")
-    sys.exit(1)
-PY
+  python3 -I -B "$HS_ARCHIVE_BIN" validate "$archive" "$max_bytes" "$max_members"
 }
 
-# Sidecar discovery and strict KEY=VALUE parser (never `source`s .conf files).
+# Mixin sidecar discovery and strict KEY=VALUE parser (never `source`s .conf files).
 sidecar_valid_name() {
   local n="${1:-}"
   [[ "$n" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || return 1
@@ -155,9 +107,7 @@ sidecar_valid_name() {
 sidecar_conf_path() {
   local name="$1"
   sidecar_valid_name "$name" || return 1
-  if [ -r "$HS_PERSIST_SIDECARS_DIR/${name}.conf" ]; then
-    printf '%s' "$HS_PERSIST_SIDECARS_DIR/${name}.conf"
-  elif [ -r "$HS_SIDECARS_DIR/${name}.conf" ]; then
+  if [ -r "$HS_SIDECARS_DIR/${name}.conf" ]; then
     printf '%s' "$HS_SIDECARS_DIR/${name}.conf"
   else
     return 1
@@ -165,15 +115,13 @@ sidecar_conf_path() {
 }
 
 sidecar_names() {
-  local d f base
+  local f base
+  [ -d "$HS_SIDECARS_DIR" ] || return 0
   {
-    for d in "$HS_SIDECARS_DIR" "$HS_PERSIST_SIDECARS_DIR"; do
-      [ -d "$d" ] || continue
-      for f in "$d"/*.conf; do
-        [ -r "$f" ] || continue
-        base="$(basename "$f" .conf)"
-        sidecar_valid_name "$base" && printf '%s\n' "$base"
-      done
+    for f in "$HS_SIDECARS_DIR"/*.conf; do
+      [ -r "$f" ] || continue
+      base="$(basename "$f" .conf)"
+      sidecar_valid_name "$base" && printf '%s\n' "$base"
     done
   } | LC_ALL=C sort -u
 }
@@ -186,8 +134,6 @@ sidecar_shim_token_key() {
   printf 'HS_CLI_TOKEN_%s' "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9]/_/g')"
 }
 
-# Load and strictly validate a sidecar config. Optional $2 overrides the .conf
-# path so callers can validate a staged file before installing it.
 sidecar_load() {
   local name="$1" conf="${2:-}" line key val uid seen_keys=" " seen_singletons=" " skey env_k
   sidecar_valid_name "$name" || { echo "sidecar: invalid name '$name'" >&2; return 1; }
@@ -307,23 +253,12 @@ sidecar_load() {
   return 0
 }
 
-# Verify no two configured sidecars declare CLI shims that normalize to the
-# same HS_CLI_SHIM_* environment variable or binary name.
 sidecar_check_conflicts() {
-  local target_name="${1:-}" target_conf="${2:-}" sc cmd skey seen=" " names=()
+  local sc cmd skey seen=" " names=()
   mapfile -t names < <(sidecar_names)
-  if [ -n "$target_name" ]; then
-    local present=0
-    for sc in "${names[@]}"; do [ "$sc" = "$target_name" ] && present=1; done
-    [ "$present" = 1 ] || names+=("$target_name")
-  fi
   for sc in "${names[@]}"; do
     [ -n "$sc" ] || continue
-    if [ "$sc" = "$target_name" ] && [ -n "$target_conf" ]; then
-      sidecar_load "$sc" "$target_conf" || return 1
-    else
-      sidecar_load "$sc" || return 1
-    fi
+    sidecar_load "$sc" || return 1
     for cmd in "${SC_CLI_SHIMS[@]}"; do
       skey="$(sidecar_shim_env_key "$cmd")"
       case "$seen" in
@@ -337,92 +272,134 @@ sidecar_check_conflicts() {
   return 0
 }
 
-# Value of KEY from the process env, falling back to $HERMES_HOME/.env.
+# Read KEY from process env, falling back to $HERMES_HOME/.env via O_NOFOLLOW + fstat(S_ISREG).
 env_get() {
   local key="$1" val="${!1:-}"
-  if [ -z "$val" ] && [ -f "$HERMES_ENV_FILE" ] && [ ! -L "$HERMES_ENV_FILE" ]; then
-    val="$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?${key}=//p" "$HERMES_ENV_FILE" | tail -n1)"
-    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+  if [ -n "$val" ]; then
+    printf '%s' "$val"
+    return 0
   fi
-  printf '%s' "$val"
+  [ -d "$HERMES_HOME" ] || return 0
+  python3 -I -B - "$HERMES_HOME" "$key" <<'PY' 2>/dev/null || true
+import os, re, stat, sys
+
+hdir, key = sys.argv[1], sys.argv[2]
+st = os.lstat(hdir)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.exit(0)
+dfd = os.open(hdir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(".env", flags, dir_fd=dfd)
+    except OSError:
+        sys.exit(0)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+        fst = os.fstat(f.fileno())
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > 1024 * 1024:
+            sys.exit(0)
+        pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=(.*)$")
+        val = ""
+        for line in f:
+            m = pat.match(line.rstrip("\r\n"))
+            if m:
+                val = m.group(1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        sys.stdout.write(val)
+finally:
+    os.close(dfd)
+PY
 }
 
-# Insert or replace KEY=VALUE in $HERMES_HOME/.env (mode 0600) safely using
-# isolated Python with O_NOFOLLOW + atomic replace so symlinks planted in an
-# agent-writable directory are never followed.
+# Serialized, symlink/FIFO-safe, atomic KEY=VALUE update(s) in $HERMES_HOME/.env.
+# Usage: env_set KEY VALUE [KEY2 VALUE2 ...]
 env_set() {
-  local key="$1" value="$2"
   mkdir -p "$HERMES_HOME"
-  python3 -I - "$HERMES_HOME" "$key" "$value" <<'PY'
-import errno, os, re, secrets, stat, sys
+  python3 -I -B - "$HERMES_HOME" "$HS_ENV_LOCK" "$@" <<'PY'
+import errno, fcntl, os, re, secrets, stat, sys
 
-hdir, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
-if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-    sys.stderr.write(f"env_set: invalid key {key!r}\n")
+hdir, lock_path = sys.argv[1], sys.argv[2]
+pairs = sys.argv[3:]
+if not pairs or len(pairs) % 2 != 0:
+    sys.stderr.write("env_set: expected KEY VALUE pairs\n")
     sys.exit(1)
-if "\n" in value or "\r" in value:
-    sys.stderr.write("env_set: value must not contain newlines\n")
-    sys.exit(1)
+
+updates = []
+for i in range(0, len(pairs), 2):
+    k, v = pairs[i], pairs[i + 1]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+        sys.stderr.write(f"env_set: invalid key {k!r}\n")
+        sys.exit(1)
+    if "\n" in v or "\r" in v:
+        sys.stderr.write("env_set: value must not contain newlines\n")
+        sys.exit(1)
+    updates.append((k, v))
 
 st = os.lstat(hdir)
 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
     sys.stderr.write(f"env_set: refusing non-directory or symlink {hdir!r}\n")
     sys.exit(1)
 
-dir_fd = os.open(hdir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
-    lines = []
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    dir_fd = os.open(hdir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        fd = os.open(".env", open_flags, dir_fd=dir_fd)
+        lines = []
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                os.close(fd)
+            fd = os.open(".env", open_flags, dir_fd=dir_fd)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    os.close(fd)
+                    os.unlink(".env", dir_fd=dir_fd)
+                else:
+                    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                        lines = f.read().splitlines()
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
                 os.unlink(".env", dir_fd=dir_fd)
             else:
-                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.read().splitlines()
+                raise
+
+        for key, value in updates:
+            pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=")
+            lines = [ln for ln in lines if not pat.match(ln)]
+            lines.append(f"{key}={value}")
+
+        tmp_name = f".env.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+        try:
+            os.fchmod(tfd, 0o600)
+            with os.fdopen(tfd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp_name, ".env", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except Exception:
             try:
-                os.close(fd)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
             raise
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            os.unlink(".env", dir_fd=dir_fd)
-        else:
-            raise
-
-    pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=")
-    kept = [ln for ln in lines if not pat.match(ln)]
-    kept.append(f"{key}={value}")
-
-    tmp_name = f".env.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
-    try:
-        os.fchmod(tfd, 0o600)
-        with os.fdopen(tfd, "w", encoding="utf-8") as f:
-            f.write("\n".join(kept) + "\n")
-        os.replace(tmp_name, ".env", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    except Exception:
-        try:
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        except OSError:
-            pass
-        raise
+    finally:
+        os.close(dir_fd)
 finally:
-    os.close(dir_fd)
+    os.close(lock_fd)
 PY
 }
 
-# Safely write a small file inside an agent-writable directory using O_NOFOLLOW + atomic replace.
 safe_write_agent_file() {
   local dir="$1" fname="$2" content="$3" mode="${4:-0644}"
-  python3 -I - "$dir" "$fname" "$content" "$mode" <<'PY'
+  python3 -I -B - "$dir" "$fname" "$content" "$mode" <<'PY'
 import os, secrets, stat, sys
 
 d, fname, content, mode = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4], 8)
@@ -452,6 +429,3 @@ PY
 }
 
 hermes_installed() { [ -x "$HERMES_REAL_BIN" ]; }
-
-supervisor_running() { supervisorctl -c "$SUPERVISOR_CONF" pid >/dev/null 2>&1; }
-sctl() { supervisorctl -c "$SUPERVISOR_CONF" "$@"; }

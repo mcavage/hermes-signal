@@ -54,9 +54,14 @@ sbx --cloud exec hermes-signal hermes-signal doctor
 
 - **Local sandbox:** `sbx run --name hermes-signal mcavage/hermes-signal:latest`
 - **Web Console:** **New → Add a public kit →** `mcavage/hermes-signal:latest`
-- **Preview or customize `setup-cloud.sh`:** pass `--dry-run`, `--type micro` (billed; for accounts without an included sandbox), `--allow-network HOST`, `--no-browser`, `--no-rotator`, `--signal-mode all`, `--update-time 02:00`, `--update-tz America/New_York`, or `--skills-repo https://github.com/<you>/skills` after `bash -s --`.
+- **Preview or customize `setup-cloud.sh`:** pass `--dry-run`, `--type micro` (billed; for accounts without an included sandbox), `--static-mcp cloudflare` (attach Docker Cloud MCP servers), `--allow-network HOST`, `--browser chromium|lightpanda|false`, `--no-rotator`, `--signal-mode all`, `--update-time 02:00`, `--update-tz America/New_York`, or `--skills-repo https://github.com/<you>/skills` after `bash -s --`.
 
 </details>
+
+## Extending Hermes
+
+- **Cloud / Console MCP servers (Cloudflare, Notion, Linear, etc.):** pass `--static-mcp cloudflare` (repeatable) to `setup-cloud.sh` or `sbx --cloud run`. `hermes-signal` forwards `MCP_GATEWAY_URL` into `hs-hermes` and auto-registers `mcp_servers.mcp-gateway` in `~/.hermes/config.yaml`.
+- **Isolated CLI / service sidecars (`gog`, `o365`, etc.):** compose an `sbx` mixin kit that drops `/etc/hermes-signal/sidecars.d/<name>.conf` (see [`docs/sidecars.md`](docs/sidecars.md) and [`examples/sidecars/gog/`](examples/sidecars/gog/)).
 
 ## Honest boundaries
 
@@ -64,4 +69,4 @@ Container isolation stops a prompt-injected agent from reading your Signal keys,
 
 ## Docs
 
-[Architecture & Hardening](docs/architecture.md) · [Operations & Configuration](docs/operations.md) · [Security Model](docs/security.md) · [Verification & Testing](TESTING.md) · [Agent Skill](skills/hermes-signal/SKILL.md) · [MIT License](LICENSE)
+[Architecture & Hardening](docs/architecture.md) · [Operations & Configuration](docs/operations.md) · [Mixin Sidecars](docs/sidecars.md) · [Security Model](docs/security.md) · [Verification & Testing](TESTING.md) · [Agent Skill](skills/hermes-signal/SKILL.md) · [MIT License](LICENSE)

@@ -53,8 +53,16 @@ _ADMIN_METHODS = frozenset({
     "link", "register", "verify", "unregister", "deleteLocalAccountData",
     "updateAccount", "setPin", "removePin", "startLink", "finishLink",
 })
+# Explicit safe method allowlist for `all` mode (dedicated bot / groups):
+# widens recipient/group/event scope without exposing arbitrary admin RPCs.
+_ALL_MODE_METHODS = frozenset({
+    "version", "listAccounts", "listContacts", "getContact", "listGroups",
+    "getAttachment", "send", "sendTyping", "sendReaction", "sendReceipt",
+    "remoteDelete", "getUserStatus",
+})
 
 _state_lock = threading.Lock()
+_conn_sem = threading.BoundedSemaphore(32)
 _sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
 _allowed_attachments: OrderedDict[tuple[str, str], None] = OrderedDict()
 _last_account_key = ""
@@ -210,10 +218,10 @@ def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -
     # parameters (attachments, previewImage, avatar, sticker) so hs-hermes can
     # never exfiltrate /data/signal-cli keys via signal-cli file reads.
     if mode == "all":
-        if method in _ADMIN_METHODS:
-            return None, False, f"admin method '{method}' is disabled over signal-proxy"
+        if method in _ADMIN_METHODS or method not in _ALL_MODE_METHODS:
+            return None, False, f"method '{method}' is not allowed over signal-proxy"
         if _has_forbidden_attachment(params):
-            return None, False, "local-file parameters (attachments/avatar/previewImage) are disabled in hs-signal"
+            return None, False, "local-file parameters (attachments/avatar/previewImage/sticker) are disabled in hs-signal"
         out = {"jsonrpc": "2.0", "method": method, "params": params}
         if "id" in req:
             out["id"] = req_id
@@ -616,6 +624,27 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         host, port = self.server_address[:2]
         self.server_name = str(host)
         self.server_port = int(port)
+
+    def process_request(self, request, client_address):
+        # Enforce caller IP and concurrency limit BEFORE spawning a worker thread.
+        if ALLOWED_CLIENT_IP and client_address[0] not in (ALLOWED_CLIENT_IP, "127.0.0.1"):
+            self.shutdown_request(request)
+            return
+        if not _conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            _conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(30)
+            super().process_request_thread(request, client_address)
+        finally:
+            _conn_sem.release()
 
 
 def main() -> None:

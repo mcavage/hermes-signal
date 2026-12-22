@@ -8,11 +8,7 @@ export HOME="${HOME:-/home/agent}"
 
 mkdir -p "$HERMES_HOME/logs/supervisor"
 
-# Hermes asks "Help improve Hermes?" on first use. Answer it for the user: no. Hermes treats
-# an answer as settled only with the current offer_version (a "no" without it is asked again),
-# so write that too, reading the version from the packaged Hermes so an image upgrade that
-# bumps it is answered on the next start. An explicit opt-in (`hermes setup telemetry`) is
-# left alone. (`config get` reports false even when unanswered, so look for the keys themselves.)
+# Hermes asks "Help improve Hermes?" on first use. Answer it for the user: no.
 if hermes_installed && [ "$("$HERMES_REAL_BIN" config get telemetry.shared_metrics.enabled 2>/dev/null | tail -n 1)" != true ]; then
   offer="$(sed -n 's/^OFFER_VERSION = \([0-9][0-9]*\).*/\1/p' /opt/hermes-agent/app/hermes_cli/observability/shared_metrics_consent.py 2>/dev/null | head -n 1)"
   if ! grep -qE "^ +offer_version: ${offer:-2}\$" "$HERMES_HOME/config.yaml" 2>/dev/null; then
@@ -20,6 +16,55 @@ if hermes_installed && [ "$("$HERMES_REAL_BIN" config get telemetry.shared_metri
       "$HERMES_REAL_BIN" config set "telemetry.shared_metrics.${kv%%=*}" "${kv#*=}" >/dev/null 2>&1
     done
   fi
+fi
+
+# Auto-wire Docker Sandboxes' MCP gateway (e.g. Cloudflare or any console/CLI
+# --static-mcp server) into ~/.hermes/config.yaml when MCP_GATEWAY_URL is set,
+# and clean up any stale entry when absent.
+if [ -x /opt/hermes-agent/.venv/bin/python ]; then
+  /opt/hermes-agent/.venv/bin/python -I -B - "$HERMES_HOME/config.yaml" <<'PY' 2>/dev/null || true
+import os, sys
+from pathlib import Path
+from ruamel.yaml import YAML
+
+cfg_path = Path(sys.argv[1])
+mcp_url = os.environ.get("MCP_GATEWAY_URL", "").strip()
+mcp_tok = os.environ.get("MCP_SENTINEL_TOKEN_NAME", "").strip()
+
+yaml = YAML()
+yaml.preserve_quotes = True
+data = {}
+if cfg_path.is_file():
+    loaded = yaml.load(cfg_path.read_text(encoding="utf-8"))
+    if isinstance(loaded, dict):
+        data = loaded
+
+changed = False
+if mcp_url:
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcp_servers"] = servers
+    entry = {"url": mcp_url}
+    if mcp_tok:
+        entry["headers"] = {"Authorization": f"Bearer {mcp_tok}"}
+    if servers.get("mcp-gateway") != entry:
+        servers["mcp-gateway"] = entry
+        changed = True
+else:
+    servers = data.get("mcp_servers")
+    if isinstance(servers, dict) and "mcp-gateway" in servers:
+        del servers["mcp-gateway"]
+        changed = True
+
+if changed:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_name(f".config.yaml.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.dump(data, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+PY
 fi
 
 /opt/hermes-signal/bin/hermes-skills-sync || true

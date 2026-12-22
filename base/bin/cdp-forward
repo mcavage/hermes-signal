@@ -216,9 +216,13 @@ async def pipe(r: asyncio.StreamReader, w: asyncio.StreamWriter, conn_last: list
         pass
     finally:
         try:
-            w.close()
+            if w.can_write_eof():
+                w.write_eof()
         except Exception:
-            pass
+            try:
+                w.close()
+            except Exception:
+                pass
 
 
 async def handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
@@ -236,19 +240,21 @@ async def handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
     now = time.monotonic()
     _last_activity = now
     conn_last = [now]
+    uw = None
     try:
         try:
             ur, uw = await _ensure_chrome_and_connect()
         except Exception:
             cw.close()
             return
-        t1 = asyncio.create_task(pipe(cr, uw, conn_last))
-        t2 = asyncio.create_task(pipe(ur, cw, conn_last))
-        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(pipe(cr, uw, conn_last), pipe(ur, cw, conn_last), return_exceptions=True)
     finally:
+        for w in (cw, uw):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
         _active_conns = max(0, _active_conns - 1)
         _last_activity = time.monotonic()
 

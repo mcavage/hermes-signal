@@ -21,6 +21,7 @@
 #   --kit REF             Kit reference (default: mcavage/hermes-signal:latest)
 #   --allow-network HOST  Extra host[:port] the sandbox may reach (repeatable). Some
 #                         organizations only accept a sandbox's own rules at create
+#   --static-mcp SERVER   Cloud MCP server(s) to attach (e.g. cloudflare; repeatable or comma-separated)
 #   --browser MODE        Browser mode: chromium (default) | lightpanda | false
 #   --no-browser          Disable the browser container (alias for --browser false)
 #   --signal-mode MODE    note-to-self (default) | all
@@ -46,6 +47,7 @@ SKILLS_REF=""
 UPDATE_TIME="00:30"
 UPDATE_TZ="America/Los_Angeles"
 ALLOW_NETWORK=()
+STATIC_MCP=()
 WITH_ROTATOR=1
 ROTATOR_EXPLICIT=0
 WAIT_READY=1
@@ -163,6 +165,7 @@ while [ "$#" -gt 0 ]; do
     --ttl)            SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)            SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
     --allow-network)  ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
+    --static-mcp)     STATIC_MCP+=("${2:?--static-mcp requires server name(s)}"); shift 2 ;;
     --browser)        BROWSER="${2:?--browser requires chromium|lightpanda|false}"; shift 2 ;;
     --no-browser)     BROWSER="false"; shift ;;
     --signal-mode)    SIGNAL_MODE="${2:?--signal-mode requires note-to-self|all}"; shift 2 ;;
@@ -296,6 +299,11 @@ if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
     run_args+=(--allow-network "$host")
   done
 fi
+if [ "${#STATIC_MCP[@]}" -gt 0 ]; then
+  for srv in "${STATIC_MCP[@]}"; do
+    run_args+=(--static-mcp "$srv")
+  done
+fi
 run_args+=("$SANDBOX_KIT")
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -396,6 +404,11 @@ if [ "$WITH_ROTATOR" = 1 ]; then
   if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
     for host in "${ALLOW_NETWORK[@]}"; do
       rot_args+=(--allow-network "$host")
+    done
+  fi
+  if [ "${#STATIC_MCP[@]}" -gt 0 ]; then
+    for srv in "${STATIC_MCP[@]}"; do
+      rot_args+=(--static-mcp "$srv")
     done
   fi
   [ "$DRY_RUN" = 1 ] && rot_args+=(--dry-run)

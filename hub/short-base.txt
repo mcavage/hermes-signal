@@ -1,1 +1,1 @@
-Workload image under the hermes-signal kit: admin scripts and a Hermes seed on sbx/shell
+Thin admin-plane workload image (<5 MB on sbx/shell) for the hermes-signal kit

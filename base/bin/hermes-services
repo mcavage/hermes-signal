@@ -14,7 +14,7 @@ case "${1:-status}" in
   start)
     # The first start pulls images (minutes), longer than a cloud sandbox
     # allows its startup hooks, so detach; the launcher waits for it.
-    setsid -f /opt/hermes-signal/bin/hermes-containers up >>/tmp/hermes-containers.log 2>&1 </dev/null
+    setsid -f /opt/hermes-signal/bin/hermes-containers ensure >>/tmp/hermes-containers.log 2>&1 </dev/null
     setsid -f /opt/hermes-signal/bin/hermes-autoupdate daemon >/dev/null 2>&1 </dev/null
     echo "starting the containers in the background (log: /tmp/hermes-containers.log)" ;;
   stop)

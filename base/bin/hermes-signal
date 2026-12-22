@@ -10,12 +10,12 @@
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
 #   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate|<sidecar>]
 #   hermes-signal restart [signal|gateway|browser|autoupdate|<sidecar>|all]
-#   hermes-signal sidecar <list|add|remove|exec> ... manage isolated sidecar containers
-#   hermes-signal update                             check for newer DHI images now (upgrades containers + checks root image)
-#   hermes-signal upgrade                            force-pull newest container images and recreate containers
+#   hermes-signal sidecar <list|exec> ...            inspect or auth mixin sidecar containers
+#   hermes-signal update                             check for newer DHI images now
+#   hermes-signal upgrade                            pull newest container images and recreate containers
 #   hermes-signal backup [archive.tar.gz]            snapshot Hermes state + workspace + Signal keys
 #   hermes-signal restore <archive.tar.gz>           restore a backup into this sandbox
-#   hermes-signal save                               save compact Hermes state & workspace onto /var/lib/hermes-signal
+#   hermes-signal save [--strict]                    save SQLite-safe Hermes state & workspace to cloud volume
 #   hermes-signal reset                              forget the local Signal link
 set -uo pipefail
 ORIG_PWD="$PWD"
@@ -53,6 +53,9 @@ cmd_link() {
 
   linked="$(sig_account)"
   if [ -n "$linked" ]; then
+    if [ "$linked" != "$acct" ]; then
+      die "account $linked is already linked (requested $acct). Remove it from Linked Devices on that phone and run 'hermes-signal reset' first."
+    fi
     echo "$linked is already linked. To re-link, remove it from the phone's Linked Devices,"
     echo "then: hermes-signal reset && hermes-signal link $acct"
   else
@@ -76,23 +79,24 @@ cmd_link() {
     done < <(signal_cli link -n "$name" 2>&1)
     linked="$(sig_account)"
     [ -n "$linked" ] || die "linking did not complete for $acct (wrong phone? QR expired?). Try again."
+    if [ "$linked" != "$acct" ]; then
+      die "phone linked $linked instead of requested $acct; refusing to enable gateway. Remove '$name' from $linked's Linked Devices, then run: hermes-signal reset && hermes-signal link $acct"
+    fi
   fi
 
-  if [ "$linked" != "$acct" ]; then
-    echo "warning: requested $acct but phone linked account $linked (using $linked)" >&2
-  fi
-
-  env_set SIGNAL_ACCOUNT "$linked" || die "failed to write SIGNAL_ACCOUNT to $HERMES_ENV_FILE"
-  env_set SIGNAL_HTTP_URL "$API" || die "failed to write SIGNAL_HTTP_URL to $HERMES_ENV_FILE"
   if [ -z "$(env_get SIGNAL_ALLOWED_USERS)" ]; then
-    env_set SIGNAL_ALLOWED_USERS "$linked" || die "failed to write SIGNAL_ALLOWED_USERS to $HERMES_ENV_FILE"
+    env_set SIGNAL_ACCOUNT "$linked" SIGNAL_HTTP_URL "$API" SIGNAL_ALLOWED_USERS "$linked" \
+      || die "failed to write Signal config to $HERMES_ENV_FILE"
     echo "SIGNAL_ALLOWED_USERS defaulted to $linked (yourself). Add others with: hermes-signal allow +1...,+1..."
+  else
+    env_set SIGNAL_ACCOUNT "$linked" SIGNAL_HTTP_URL "$API" \
+      || die "failed to write Signal config to $HERMES_ENV_FILE"
   fi
   echo "Waiting for the signal-cli daemon to pick up the account..."
   for _ in $(seq 1 30); do api_check && { up=1; break; }; sleep 2; done
   gwctl restart hermes-gateway >/dev/null 2>&1 || gwctl start hermes-gateway >/dev/null 2>&1 || true
   for _ in $(seq 1 10); do
-    if gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING; then
+    if gwctl status hermes-gateway 2>/dev/null | grep RUNNING >/dev/null; then
       gw_ok=1
       break
     fi
@@ -126,7 +130,7 @@ cmd_allow() {
     need_e164 "$item"
     cleaned="${cleaned:+$cleaned,}$item"
   done
-  env_set SIGNAL_ALLOWED_USERS "$cleaned"
+  env_set SIGNAL_ALLOWED_USERS "$cleaned" || die "failed to update $HERMES_ENV_FILE"
   ensure_services
   gwctl restart hermes-gateway >/dev/null 2>&1 || die "failed to restart hermes-gateway"
   echo "SIGNAL_ALLOWED_USERS=$cleaned (gateway restarted)"
@@ -141,6 +145,12 @@ cmd_status() {
   echo
   if api_check; then echo "signal-cli daemon: healthy at $API"
   else echo "signal-cli daemon: not answering at $API"; fi
+  if [ -s "$HS_RESTORE_FAILED_FILE" ]; then
+    echo
+    echo "WARNING: a previous cloud-volume restore failed (auto-save paused to protect kept copies):"
+    sed 's/^/  /' "$HS_RESTORE_FAILED_FILE"
+    echo "  Inspect /var/lib/hermes-signal/*.unrestored-* then run 'hermes-signal save' to resume auto-saves."
+  fi
   if [ -s "$HS_ROOT_UPDATE_FILE" ]; then
     echo
     echo "NOTICE: newer root sandbox image available: $(cat "$HS_ROOT_UPDATE_FILE")"
@@ -223,6 +233,9 @@ cmd_doctor() {
   else
     echo "        auto-update ($utime $tz): daemon not running"
   fi
+  if [ -s "$HS_RESTORE_FAILED_FILE" ]; then
+    printf '  WARN  previous restore failed (auto-save paused; see %s)\n' "$HS_RESTORE_FAILED_FILE"
+  fi
   if [ -s "$HS_ROOT_UPDATE_FILE" ]; then
     echo "        root image update available: $(cat "$HS_ROOT_UPDATE_FILE") (recreate sandbox to apply)"
   fi
@@ -231,6 +244,10 @@ cmd_doctor() {
   if [ -n "${GH_TOKEN:-}" ]; then
     run_check "proxy GitHub token forwarded to hs-hermes" "hermes-containers up (recreate container to pass GH_TOKEN)" \
       docker exec "$HS_HERMES_CTR" sh -c '[ -n "${GH_TOKEN:-}" ]'
+  fi
+  if [ -n "${MCP_GATEWAY_URL:-}" ]; then
+    run_check "MCP gateway forwarded to hs-hermes" "hermes-containers up (recreate container to pass MCP_GATEWAY_URL)" \
+      docker exec "$HS_HERMES_CTR" sh -c '[ -n "${MCP_GATEWAY_URL:-}" ]'
   fi
   local ctrs=("$HS_HERMES_CTR" "$HS_SIGNAL_CTR")
   browser_enabled && ctrs+=("$HS_BROWSER_CTR")
@@ -311,56 +328,38 @@ cmd_update()  { exec /opt/hermes-signal/bin/hermes-autoupdate --now; }
 cmd_upgrade() { exec /opt/hermes-signal/bin/hermes-containers upgrade; }
 
 tar_hermes_state() {
-  local dest="$1"
-  # Archive Hermes user state as uid 1000 (never as root; skip 3.6+ GB of
-  # disposable runtime/caches that re-seed from the image).
-  tar -C "$HERMES_HOME" \
-    --warning=no-file-changed \
-    --exclude=./tools --exclude=./cache --exclude=./hermes-agent --exclude=./installs \
-    --exclude=./logs --exclude=./backups --exclude=./state-snapshots --exclude=./runtime \
-    --exclude=./audio_cache --exclude=./image_cache --exclude=./terminal-sessions \
-    --exclude=./source-checks --exclude=./plugin-update-checks --exclude=./pending_messages \
-    --exclude=./gateway --exclude=./telemetry --exclude=./.curator_backups \
-    --exclude=./.disk_reserve --exclude=./models_dev_cache.* --exclude=./provider_models_cache.* \
-    --exclude=./gateway.pid --exclude=./gateway.sock --exclude=./gateway.lock \
-    --exclude=./gateway-starts.log --exclude=./gateway_state.json \
-    --exclude=./processes.json --exclude=./spawn-ledger.json \
-    --exclude=./.kit-* --exclude=./.hermes-update-* \
-    --exclude=./*.lock --exclude=./*.bak-* \
-    -czf "$dest" .
-  local rc=$?
-  [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
+  python3 -I -B "$HS_ARCHIVE_BIN" create-hermes "$HERMES_HOME" "$1" 268435456 10000
 }
 
 tar_workspace_state() {
-  local ws="${WORKSPACE_DIR:-$HOME/workspace}" dest="$1"
-  [ -d "$ws" ] || return 1
-  # Exclude only unmistakable cache/dependency directories (never user source
-  # directories like build/ or dist/ or *.log files).
-  tar -C "$ws" \
-    --warning=no-file-changed \
-    --exclude=node_modules --exclude=.venv --exclude=venv --exclude=__pycache__ \
-    --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache \
-    --exclude=.cache --exclude=.next --exclude='*.tmp' \
-    -czf "$dest" .
-  local rc=$?
-  [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]
+  local ws="${WORKSPACE_DIR:-$HOME/workspace}"
+  python3 -I -B "$HS_ARCHIVE_BIN" create-workspace "$ws" "$1" 134217728 10000
 }
 
-# persist_archive <tmp> <dest>: move an archive onto the cloud volume. Writes next
-# to the target, flushes, then renames, so stopping the sandbox right after a save
-# can't leave a truncated archive in place of a good one.
+# persist_archive <tmp> <dest> [keep_prev]: write next to target, fsync,
+# optionally rotate the previous good copy to <dest>.prev when space permits,
+# atomically rename, and sync directory so a stop right after save never leaves
+# a truncated archive.
 persist_archive() {
-  local tmp="$1" dest="$2" new=""
-  # Leftovers from a save that was cut off.
+  local tmp="$1" dest="$2" keep_prev="${3:-0}" new="" avail_kb cur_kb
   as_root find "$HS_PERSIST_DIR" -maxdepth 1 -name "${dest##*/}.new.*" -mmin +60 -delete || true
   if new="$(as_root mktemp "$dest.new.XXXXXX")" \
      && as_root install -o "$(id -u)" -g "$(id -g)" -m 0600 "$tmp" "$new" \
-     && as_root sync "$new" \
-     && as_root mv -f "$new" "$dest" \
-     && as_root sync -f "$HS_PERSIST_DIR"; then
-    rm -f "$tmp"
-    return 0
+     && as_root sync "$new"; then
+    if [ "$keep_prev" = 1 ] && [ -f "$dest" ]; then
+      avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+      cur_kb="$(du -sk "$dest" 2>/dev/null | awk '{print $1}')"
+      if [ "$(( ${avail_kb:-0} - ${cur_kb:-0} ))" -ge 20480 ]; then
+        as_root cp -f "$dest" "${dest}.prev" 2>/dev/null || true
+        as_root chmod 0600 "${dest}.prev" 2>/dev/null || true
+        as_root sync "${dest}.prev" 2>/dev/null || true
+      fi
+    fi
+    if as_root mv -f "$new" "$dest" \
+       && as_root sync -f "$HS_PERSIST_DIR"; then
+      rm -f "$tmp"
+      return 0
+    fi
   fi
   [ -n "$new" ] && as_root rm -f "$new"
   rm -f "$tmp"
@@ -391,56 +390,66 @@ cmd_save() {
     rm -f "$tmp"
     die "failed to archive $HERMES_HOME"
   fi
-  persist_archive "$tmp" "$HS_PERSIST_STATE" || die "failed to write $HS_PERSIST_STATE"
+  persist_archive "$tmp" "$HS_PERSIST_STATE" 1 || die "failed to write $HS_PERSIST_STATE"
   state_bytes="$(stat -c '%s' "$HS_PERSIST_STATE" 2>/dev/null || wc -c < "$HS_PERSIST_STATE")"
   if [ "$quiet" = 0 ]; then
     sz="$(du -h "$HS_PERSIST_STATE" | awk '{print $1}')"
     echo "Saved Hermes state to $HS_PERSIST_STATE ($sz)"
   fi
 
-  # Also persist compact ~/workspace files when non-empty and >= 20 MB headroom
-  # remains on /var/lib/hermes-signal (accounting for transient staging copy);
-  # remove stale archive if workspace is now empty.
-  if [ -d "$ws" ] && [ -n "$(ls -A "$ws" 2>/dev/null)" ]; then
-    local wtmp avail_kb new_kb budget_kb
-    wtmp="$(mktemp /tmp/hermes-workspace.XXXXXX.tar.gz)"
-    if tar_workspace_state "$wtmp"; then
-      avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
-      new_kb="$(du -sk "$wtmp" 2>/dev/null | awk '{print $1}')"
-      # The previous archive stays until the new one is on disk, so its space
-      # doesn't count as available.
-      budget_kb=$(( ${avail_kb:-0} - 20480 ))
-      if [ "${new_kb:-0}" -le "$budget_kb" ]; then
-        if persist_archive "$wtmp" "$HS_PERSIST_WORKSPACE"; then
-          ws_status="saved"
-          ws_bytes="$(stat -c '%s' "$HS_PERSIST_WORKSPACE" 2>/dev/null || wc -c < "$HS_PERSIST_WORKSPACE")"
-          if [ "$quiet" = 0 ]; then
-            sz="$(du -h "$HS_PERSIST_WORKSPACE" | awk '{print $1}')"
-            echo "Saved workspace to $HS_PERSIST_WORKSPACE ($sz)"
+  # Persist compact ~/workspace files when non-empty and >= 20 MB headroom remains.
+  if [ -d "$ws" ]; then
+    local ws_entries=""
+    if ! ws_entries="$(ls -A "$ws" 2>/dev/null)"; then
+      ws_status="unreadable"
+      echo "warning: workspace $ws is unreadable" >&2
+    elif [ -n "$ws_entries" ]; then
+      local wtmp avail_kb new_kb budget_kb
+      wtmp="$(mktemp /tmp/hermes-workspace.XXXXXX.tar.gz)"
+      if tar_workspace_state "$wtmp"; then
+        avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+        new_kb="$(du -sk "$wtmp" 2>/dev/null | awk '{print $1}')"
+        budget_kb=$(( ${avail_kb:-0} - 20480 ))
+        if [ "${new_kb:-0}" -le "$budget_kb" ]; then
+          if persist_archive "$wtmp" "$HS_PERSIST_WORKSPACE" 0; then
+            ws_status="saved"
+            ws_bytes="$(stat -c '%s' "$HS_PERSIST_WORKSPACE" 2>/dev/null || wc -c < "$HS_PERSIST_WORKSPACE")"
+            if [ "$quiet" = 0 ]; then
+              sz="$(du -h "$HS_PERSIST_WORKSPACE" | awk '{print $1}')"
+              echo "Saved workspace to $HS_PERSIST_WORKSPACE ($sz)"
+            fi
+          else
+            ws_status="error"
+            echo "warning: failed to write $HS_PERSIST_WORKSPACE" >&2
           fi
         else
-          ws_status="error"
-          echo "warning: failed to write $HS_PERSIST_WORKSPACE" >&2
+          rm -f "$wtmp"
+          ws_status="skipped_over_budget"
+          [ "$quiet" = 0 ] && echo "Skipped workspace save (${new_kb:-?} KB exceeds headroom on $HS_PERSIST_DIR; keep large files in git)" >&2
         fi
       else
         rm -f "$wtmp"
-        ws_status="skipped_over_budget"
-        [ "$quiet" = 0 ] && echo "Skipped workspace save (${new_kb:-?} KB exceeds headroom on $HS_PERSIST_DIR; keep large files in git)" >&2
+        ws_status="error"
       fi
     else
-      rm -f "$wtmp"
-      ws_status="error"
+      if ! as_root rm -f "$HS_PERSIST_WORKSPACE" 2>/dev/null; then
+        ws_status="error"
+      else
+        as_root sync -f "$HS_PERSIST_DIR" 2>/dev/null || true
+        ws_status="empty"
+      fi
     fi
   else
-    as_root rm -f "$HS_PERSIST_WORKSPACE" 2>/dev/null || true
     ws_status="empty"
   fi
 
   ts="$(date -u +%FT%TZ)"
-  local meta
+  local meta mtmp
   meta="$(printf '{"saved_at":"%s","hermes_state_bytes":%s,"workspace_status":"%s","workspace_bytes":%s}\n' \
     "$ts" "${state_bytes:-0}" "$ws_status" "${ws_bytes:-0}")"
-  if ! printf '%s' "$meta" | as_root tee "$HS_PERSIST_META" >/dev/null 2>&1; then
+  mtmp="$(mktemp /tmp/hs-meta.XXXXXX)"
+  printf '%s' "$meta" > "$mtmp"
+  if ! persist_archive "$mtmp" "$HS_PERSIST_META" 0; then
     [ "$strict" = 1 ] && die "strict save failed: could not write $HS_PERSIST_META"
   fi
   as_root chmod 644 "$HS_PERSIST_META" 2>/dev/null || true
@@ -448,14 +457,41 @@ cmd_save() {
     safe_write_agent_file "$HERMES_HOME" ".last-save.json" "$meta" 0644 2>/dev/null || true
   fi
 
-  if [ "$strict" = 1 ] && [ "$ws_status" = "error" ]; then
-    die "strict save failed: workspace archiving returned error"
+  # Explicit manual save clears any previous restore-failed guard.
+  if [ "$quiet" = 0 ] && [ -f "$HS_RESTORE_FAILED_FILE" ]; then
+    as_root rm -f "$HS_RESTORE_FAILED_FILE" 2>/dev/null || true
   fi
+
+  if [ "$strict" = 1 ]; then
+    case "$ws_status" in
+      saved|empty) ;;
+      *) die "strict save failed: workspace_status=$ws_status" ;;
+    esac
+    check_tar_safe "$HS_PERSIST_STATE" 268435456 10000 || die "strict save verification failed for $HS_PERSIST_STATE"
+    if [ "$ws_status" = "saved" ]; then
+      check_tar_safe "$HS_PERSIST_WORKSPACE" 134217728 10000 || die "strict save verification failed for $HS_PERSIST_WORKSPACE"
+    fi
+  fi
+}
+
+# Refuse writing key-bearing backups into agent-visible directories (~/.hermes or ~/workspace).
+assert_backup_dest_safe() {
+  local dest="$1" ws="${WORKSPACE_DIR:-$HOME/workspace}"
+  python3 -I -B - "$dest" "$HERMES_HOME" "$ws" <<'PY'
+import os, sys
+dest = os.path.realpath(sys.argv[1])
+for forbidden in sys.argv[2:]:
+    f = os.path.realpath(forbidden)
+    if dest == f or dest.startswith(f + os.sep):
+        sys.stderr.write(f"hermes-signal: refusing to write key-bearing backup inside agent-visible path {f} (use /tmp/...)\n")
+        sys.exit(1)
+PY
 }
 
 cmd_backup() {
   local raw_out="${1:-/tmp/hermes-signal-backup-$(date -u +%Y%m%d-%H%M%S).tar.gz}"
   local out; out="$(resolve_caller_path "$raw_out")"
+  assert_backup_dest_safe "$out" || exit 1
   local stage was_signal=0 was_gateway=0 resumed=0 ver="" ws="${WORKSPACE_DIR:-$HOME/workspace}"
   umask 077
   stage="$(mktemp -d)"
@@ -467,7 +503,7 @@ cmd_backup() {
 
   ctr_running "$HS_SIGNAL_CTR" && was_signal=1
   if ctr_running "$HS_HERMES_CTR"; then
-    gwctl status hermes-gateway 2>/dev/null | grep -q RUNNING && was_gateway=1
+    gwctl status hermes-gateway 2>/dev/null | grep RUNNING >/dev/null && was_gateway=1
     ver="$(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1 || true)"
   fi
 
@@ -511,8 +547,10 @@ cmd_backup() {
   } > "$stage/manifest.txt"
 
   mkdir -p "$(dirname "$out")"
-  tar -C "$stage" -czf "$out" "${members[@]}" || { cleanup_backup; die "failed to write $out"; }
-  chmod 600 "$out"
+  local out_tmp="${out}.tmp.$$"
+  tar -C "$stage" -czf "$out_tmp" "${members[@]}" || { rm -f "$out_tmp"; cleanup_backup; die "failed to write $out"; }
+  chmod 600 "$out_tmp"
+  mv -f "$out_tmp" "$out" || { rm -f "$out_tmp"; cleanup_backup; die "failed to publish $out"; }
 
   cleanup_backup
   trap - INT TERM
@@ -529,14 +567,25 @@ cmd_restore() {
   [ -f "$src" ] || die "archive not found: $src"
 
   umask 077
-  check_tar_safe "$src" 536870912 || die "unsafe or invalid backup archive: $src"
   stage="$(mktemp -d)"
-  tar -xzf "$src" -C "$stage" --no-same-owner --no-same-permissions || { rm -rf "$stage"; die "failed to unpack $src"; }
+  python3 -I -B "$HS_ARCHIVE_BIN" extract "$src" "$stage" 536870912 10000 \
+    || { rm -rf "$stage"; die "unsafe or invalid backup archive: $src"; }
   [ -f "$stage/hermes.tar.gz" ] || [ -f "$stage/signal.tar.gz" ] || [ -f "$stage/workspace.tar.gz" ] \
     || { rm -rf "$stage"; die "not a hermes-signal backup (missing hermes.tar.gz / signal.tar.gz / workspace.tar.gz)"; }
-  [ -f "$stage/hermes.tar.gz" ]    && { check_tar_safe "$stage/hermes.tar.gz" 268435456    || { rm -rf "$stage"; die "unsafe hermes.tar.gz"; }; }
-  [ -f "$stage/workspace.tar.gz" ] && { check_tar_safe "$stage/workspace.tar.gz" 134217728 || { rm -rf "$stage"; die "unsafe workspace.tar.gz"; }; }
-  [ -f "$stage/signal.tar.gz" ]    && { check_tar_safe "$stage/signal.tar.gz" 67108864     || { rm -rf "$stage"; die "unsafe signal.tar.gz"; }; }
+
+  # Extract & validate every sub-archive into private staging BEFORE stopping live services.
+  if [ -f "$stage/hermes.tar.gz" ]; then
+    python3 -I -B "$HS_ARCHIVE_BIN" extract "$stage/hermes.tar.gz" "$stage/hermes-out" 268435456 10000 \
+      || { rm -rf "$stage"; die "unsafe or corrupt hermes.tar.gz"; }
+  fi
+  if [ -f "$stage/workspace.tar.gz" ]; then
+    python3 -I -B "$HS_ARCHIVE_BIN" extract "$stage/workspace.tar.gz" "$stage/workspace-out" 134217728 10000 \
+      || { rm -rf "$stage"; die "unsafe or corrupt workspace.tar.gz"; }
+  fi
+  if [ -f "$stage/signal.tar.gz" ]; then
+    python3 -I -B "$HS_ARCHIVE_BIN" extract "$stage/signal.tar.gz" "$stage/signal-out" 67108864 10000 \
+      || { rm -rf "$stage"; die "unsafe or corrupt signal.tar.gz"; }
+  fi
 
   exec 8>/tmp/hermes-containers-up.lock
   flock 8
@@ -548,7 +597,7 @@ cmd_restore() {
   cleanup_restore() {
     if [ "$resumed" = 0 ]; then
       resumed=1
-      if [ "$was_signal" = 1 ] || docker inspect "$HS_SIGNAL_CTR" >/dev/null 2>&1; then
+      if [ "$was_signal" = 1 ]; then
         docker start "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
       fi
       if ctr_running "$HS_HERMES_CTR"; then
@@ -559,37 +608,36 @@ cmd_restore() {
   }
   trap 'cleanup_restore; exit 130' INT TERM
 
-  ctr_running "$HS_HERMES_CTR" && gwctl stop hermes-gateway >/dev/null 2>&1 || true
-  [ "$was_signal" = 1 ] && docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
+  if ctr_running "$HS_HERMES_CTR"; then
+    gwctl stop hermes-gateway >/dev/null 2>&1 || true
+  fi
+  if [ "$was_signal" = 1 ]; then
+    docker stop -t 15 "$HS_SIGNAL_CTR" >/dev/null || { cleanup_restore; die "failed to stop $HS_SIGNAL_CTR before restore"; }
+  fi
 
-  if [ -f "$stage/hermes.tar.gz" ]; then
+  if [ -d "$stage/hermes-out" ]; then
     mkdir -p "$HERMES_HOME"
     rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
           "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
           "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
-    tar -xzf "$stage/hermes.tar.gz" -C "$HERMES_HOME" --no-same-owner --no-same-permissions \
+    cp -a "$stage/hermes-out/." "$HERMES_HOME/" \
       || { cleanup_restore; die "failed to restore $HERMES_HOME"; }
   fi
 
-  if [ -f "$stage/workspace.tar.gz" ]; then
+  if [ -d "$stage/workspace-out" ]; then
     mkdir -p "$ws"
-    tar -xzf "$stage/workspace.tar.gz" -C "$ws" --no-same-owner --no-same-permissions \
+    cp -a "$stage/workspace-out/." "$ws/" \
       || { cleanup_restore; die "failed to restore $ws"; }
   fi
 
-  if [ -f "$stage/signal.tar.gz" ]; then
-    # Extract unprivileged into a staging dir first so a bad archive never wipes live Signal keys.
-    local sig_stage="$stage/signal-extracted"
-    mkdir -p "$sig_stage"
-    tar -xzf "$stage/signal.tar.gz" -C "$sig_stage" --no-same-owner --no-same-permissions \
-      || { cleanup_restore; die "failed to unpack signal.tar.gz"; }
+  if [ -d "$stage/signal-out" ]; then
     local sig_new="${SIGNAL_DIR}.new.$$" sig_old="${SIGNAL_DIR}.old.$$"
     as_root install -d -o 1001 -g 1001 -m 0700 "$sig_new"
-    as_root cp -a "$sig_stage/." "$sig_new/" || { as_root rm -rf "$sig_new"; cleanup_restore; die "failed to stage $SIGNAL_DIR"; }
+    as_root cp -a "$stage/signal-out/." "$sig_new/" || { as_root rm -rf "$sig_new"; cleanup_restore; die "failed to stage $SIGNAL_DIR"; }
     as_root chown -R 1001:1001 "$sig_new"
     as_root chmod 0700 "$sig_new"
     if as_root test -d "$SIGNAL_DIR"; then
-      as_root mv "$SIGNAL_DIR" "$sig_old"
+      as_root mv "$SIGNAL_DIR" "$sig_old" || { as_root rm -rf "$sig_new"; cleanup_restore; die "failed to move previous $SIGNAL_DIR"; }
     fi
     if as_root mv "$sig_new" "$SIGNAL_DIR"; then
       as_root rm -rf "$sig_old"
@@ -622,79 +670,7 @@ cmd_sidecar() {
           printf '  %-14s %-12s image=%s  shims=%s  (%s)\n' "$sc" "$state" "$SC_IMAGE" "$shims" "$SC_CONF"
         fi
       done < <(sidecar_names)
-      [ "$found" = 1 ] || echo "No sidecars configured. Drop a .conf in $HS_SIDECARS_DIR or run: hermes-signal sidecar add <name> <image> ..."
-      ;;
-    add)
-      local name="${1:-}" image="${2:-}"
-      [ -n "$name" ] && [ -n "$image" ] || die "usage: hermes-signal sidecar add <name> <image> [--shim CMD] [--port PORT] [--data-mount PATH] [--user UID:GID] [--memory MEM] [--memory-low MEM] [--health-path PATH] [--env K=V] [--pass-env VAR] [--hermes-env K=V] [--no-autoupdate]"
-      shift 2
-      sidecar_valid_name "$name" || die "invalid sidecar name '$name' (use lowercase [a-z][a-z0-9-], not reserved)"
-      local user="1002:1002" mem="256m" mem_low="128m" port="" data_mount="" health_path="" auto_update="true"
-      local envs=() pass_envs=() hermes_envs=() shims=()
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --user)            user="${2:?--user requires UID:GID}"; shift 2 ;;
-          --memory)          mem="${2:?--memory requires a size}"; shift 2 ;;
-          --memory-low)      mem_low="${2:?--memory-low requires a size}"; shift 2 ;;
-          --port)            port="${2:?--port requires a port}"; shift 2 ;;
-          --data-mount)      data_mount="${2:?--data-mount requires an absolute path}"; shift 2 ;;
-          --health-path)     health_path="${2:?--health-path requires a path}"; shift 2 ;;
-          --env)             envs+=("${2:?--env requires KEY=VAL}"); shift 2 ;;
-          --pass-env)        pass_envs+=("${2:?--pass-env requires VAR}"); shift 2 ;;
-          --hermes-env)      hermes_envs+=("${2:?--hermes-env requires KEY=VAL}"); shift 2 ;;
-          --shim|--cli-shim) shims+=("${2:?--shim requires a command name}"); shift 2 ;;
-          --no-autoupdate)   auto_update="false"; shift ;;
-          *) die "unknown option for sidecar add: $1" ;;
-        esac
-      done
-      local tmp conf="$HS_PERSIST_SIDECARS_DIR/${name}.conf" kv
-      umask 077
-      tmp="$(mktemp /tmp/hs-sidecar.XXXXXX.conf)"
-      {
-        printf '# Managed by hermes-signal sidecar add\n'
-        printf 'IMAGE=%s\n' "$image"
-        printf 'USER=%s\n' "$user"
-        printf 'MEMORY=%s\n' "$mem"
-        printf 'MEMORY_LOW=%s\n' "$mem_low"
-        [ -n "$port" ]        && printf 'PORT=%s\n' "$port"
-        [ -n "$data_mount" ]  && printf 'DATA_MOUNT=%s\n' "$data_mount"
-        [ -n "$health_path" ] && printf 'HEALTH_PATH=%s\n' "$health_path"
-        printf 'AUTO_UPDATE=%s\n' "$auto_update"
-        for kv in "${envs[@]}";        do printf 'ENV=%s\n' "$kv"; done
-        for kv in "${pass_envs[@]}";   do printf 'PASS_ENV=%s\n' "$kv"; done
-        for kv in "${hermes_envs[@]}"; do printf 'HERMES_ENV=%s\n' "$kv"; done
-        for kv in "${shims[@]}";       do printf 'CLI_SHIM=%s\n' "$kv"; done
-      } > "$tmp"
-      # Validate schema & cross-sidecar shim conflicts BEFORE overwriting any existing config.
-      if ! sidecar_load "$name" "$tmp" || ! sidecar_check_conflicts "$name" "$tmp"; then
-        rm -f "$tmp"
-        die "invalid sidecar configuration (existing config untouched)"
-      fi
-      as_root install -d -o 0 -g 1000 -m 0750 "$HS_PERSIST_SIDECARS_DIR"
-      as_root mv -f "$tmp" "$conf"
-      as_root chown 0:1000 "$conf"
-      as_root chmod 0640 "$conf"
-      echo "Configured sidecar '$name' ($conf); reconciling sidecar + hs-hermes ..."
-      /opt/hermes-signal/bin/hermes-containers reconcile-sidecar "$name"
-      ;;
-    remove|rm)
-      local name="${1:-}"
-      [ -n "$name" ] || die "usage: hermes-signal sidecar remove <name>"
-      sidecar_valid_name "$name" || die "invalid sidecar name '$name'"
-      local conf="$HS_PERSIST_SIDECARS_DIR/${name}.conf"
-      if as_root test -f "$conf"; then
-        as_root rm -f "$conf"
-        echo "Removed $conf"
-      elif [ -f "$HS_SIDECARS_DIR/${name}.conf" ]; then
-        die "$name is provided by the image/mixin ($HS_SIDECARS_DIR/${name}.conf) and cannot be removed here"
-      else
-        die "sidecar '$name' is not configured"
-      fi
-      if [ -f "$HS_SIDECARS_DIR/${name}.conf" ]; then
-        /opt/hermes-signal/bin/hermes-containers reconcile-sidecar "$name"
-      else
-        /opt/hermes-signal/bin/hermes-containers remove-sidecar "$name"
-      fi
+      [ "$found" = 1 ] || echo "No mixin sidecars installed (compose an sbx mixin kit that adds /etc/hermes-signal/sidecars.d/<name>.conf)."
       ;;
     exec)
       local name="${1:-}" tty=()
@@ -706,7 +682,7 @@ cmd_sidecar() {
       exec docker exec "${tty[@]}" "hs-$name" "$@"
       ;;
     *)
-      die "usage: hermes-signal sidecar <list|add|remove|exec> ..." ;;
+      die "usage: hermes-signal sidecar <list|exec> ..." ;;
   esac
 }
 
@@ -715,8 +691,7 @@ cmd_reset() {
   [ "$a" = y ] || exit 1
   docker stop "$HS_SIGNAL_CTR" >/dev/null 2>&1 || true
   as_root find "$SIGNAL_DIR" -mindepth 1 -delete || die "failed to remove Signal data in $SIGNAL_DIR"
-  env_set SIGNAL_ACCOUNT ""
-  env_set SIGNAL_ALLOWED_USERS ""
+  env_set SIGNAL_ACCOUNT "" SIGNAL_ALLOWED_USERS "" || die "failed to clear Signal keys from $HERMES_ENV_FILE"
   docker start "$HS_SIGNAL_CTR" >/dev/null || die "failed to restart $HS_SIGNAL_CTR"
   echo "Signal data removed and .env cleared. Link again with: hermes-signal link +1..."
 }

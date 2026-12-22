@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Unified, tamper-resistant archive creator, validator, and extractor for
+hermes-signal persistence (save, backup, restore, bootstrap).
+
+Single contract enforced on BOTH write and read:
+  * Consistent SQLite snapshots via sqlite3.Connection.backup() (never tars
+    live SQLite files alongside mismatched WAL/SHM files).
+  * Regular files and directories only (symlinks, hardlinks, sockets, FIFOs,
+    and device nodes are skipped on write and rejected on read/extract).
+  * Strict path normalization (no absolute paths, no '..' traversal).
+  * Bounded member count (default 10,000) and uncompressed bytes (default
+    256 MiB for Hermes state, 128 MiB for workspace).
+  * Full gzip stream verification through EOF (catches truncated gzip files
+    missing their CRC/ISIZE trailer).
+"""
+from __future__ import annotations
+
+import gzip
+import os
+import posixpath
+import shutil
+import sqlite3
+import stat
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+HERMES_EXCLUDES = frozenset({
+    "tools", "cache", "hermes-agent", "installs", "logs", "backups",
+    "state-snapshots", "runtime", "audio_cache", "image_cache",
+    "terminal-sessions", "source-checks", "plugin-update-checks",
+    "pending_messages", "gateway", "telemetry", ".curator_backups",
+    ".disk_reserve", "gateway.pid", "gateway.sock", "gateway.lock",
+    "gateway-starts.log", "gateway_state.json", "processes.json",
+    "spawn-ledger.json",
+})
+
+WORKSPACE_EXCLUDES = frozenset({
+    "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", ".cache", ".next",
+})
+
+
+def _skip_hermes_name(rel_parts: tuple[str, ...], name: str) -> bool:
+    if len(rel_parts) == 1:
+        if name in HERMES_EXCLUDES:
+            return True
+        if name.startswith(("models_dev_cache.", "provider_models_cache.", ".kit-", ".hermes-update-")):
+            return True
+        if name.endswith((".lock", ".db-wal", ".db-shm")) or ".bak-" in name:
+            return True
+    if name.endswith((".db-wal", ".db-shm")):
+        return True
+    return False
+
+
+def _skip_workspace_name(rel_parts: tuple[str, ...], name: str) -> bool:
+    if name in WORKSPACE_EXCLUDES or name.endswith(".tmp"):
+        return True
+    return False
+
+
+def _snapshot_sqlite(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # Open read-only when possible; fall back to standard read-write open if WAL
+    # recovery needs shared memory.
+    try:
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=15.0)
+    except sqlite3.Error:
+        src_conn = sqlite3.connect(str(src), timeout=15.0)
+    try:
+        dst_conn = sqlite3.connect(str(dst))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+
+def _validate_member(m: tarfile.TarInfo, total: int, count: int, max_bytes: int, max_members: int) -> tuple[int, int, str]:
+    count += 1
+    if count > max_members:
+        raise ValueError(f"archive exceeds {max_members} members")
+    if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+        raise ValueError(f"refusing special/link tar member: {m.name!r} (type={m.type!r})")
+    if not (m.isfile() or m.isdir()):
+        raise ValueError(f"refusing unsupported tar member type: {m.name!r}")
+    raw = m.name
+    if raw.startswith("/") or raw.startswith("\\"):
+        raise ValueError(f"refusing absolute path in archive: {raw!r}")
+    parts = raw.replace("\\", "/").split("/")
+    if ".." in parts:
+        raise ValueError(f"refusing traversal path in archive: {raw!r}")
+    norm = posixpath.normpath(raw)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        raise ValueError(f"refusing unsafe normalized path in archive: {raw!r}")
+    if m.size < 0:
+        raise ValueError(f"refusing negative size in archive: {raw!r}")
+    total += m.size
+    if total > max_bytes:
+        raise ValueError(f"archive exceeds {max_bytes} uncompressed bytes")
+    return total, count, norm
+
+
+def _drain_gzip_eof(gz: gzip.GzipFile, max_extra: int = 1024 * 1024) -> None:
+    """Read remaining gzip bytes to force CRC32/ISIZE trailer verification."""
+    extra = 0
+    while True:
+        chunk = gz.read(65536)
+        if not chunk:
+            break
+        extra += len(chunk)
+        if extra > max_extra:
+            raise ValueError("excess trailing data after tar EOF")
+
+
+def validate_archive(archive: Path, max_bytes: int, max_members: int) -> None:
+    total = 0
+    count = 0
+    with gzip.open(archive, "rb") as gz:
+        with tarfile.open(fileobj=gz, mode="r|") as tf:
+            for m in tf:
+                total, count, _ = _validate_member(m, total, count, max_bytes, max_members)
+        _drain_gzip_eof(gz)
+
+
+def extract_archive(archive: Path, dest: Path, max_bytes: int, max_members: int) -> None:
+    dest = dest.resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    total = 0
+    count = 0
+    with gzip.open(archive, "rb") as gz:
+        with tarfile.open(fileobj=gz, mode="r|") as tf:
+            for m in tf:
+                total, count, norm = _validate_member(m, total, count, max_bytes, max_members)
+                if norm == ".":
+                    continue
+                target = (dest / norm).resolve()
+                if target != dest and dest not in target.parents:
+                    raise ValueError(f"extracted path escapes destination: {m.name!r}")
+                if m.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif m.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target.is_symlink():
+                        target.unlink()
+                    src_f = tf.extractfile(m)
+                    if src_f is None:
+                        continue
+                    with open(target, "wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, 65536)
+                    mode = m.mode & 0o777
+                    if mode:
+                        try:
+                            os.chmod(target, mode & 0o755 if (mode & 0o111) else (mode & 0o644))
+                        except OSError:
+                            pass
+        _drain_gzip_eof(gz)
+
+
+def create_archive(src_dir: Path, dest: Path, kind: str, max_bytes: int, max_members: int) -> None:
+    if not src_dir.is_dir() or src_dir.is_symlink():
+        raise ValueError(f"source directory is missing or symlink: {src_dir}")
+    skip_fn = _skip_hermes_name if kind == "hermes" else _skip_workspace_name
+    total = 0
+    count = 0
+
+    with tempfile.TemporaryDirectory(prefix="hs-arch-") as td:
+        db_stage = Path(td)
+        with gzip.open(dest, "wb", compresslevel=6) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tf:
+                for root, dirs, files in os.walk(src_dir, topdown=True, followlinks=False):
+                    root_p = Path(root)
+                    rel_root = root_p.relative_to(src_dir)
+                    rel_parts = rel_root.parts
+
+                    # Prune excluded directories and symlinks in-place.
+                    kept_dirs = []
+                    for d in sorted(dirs):
+                        dp = root_p / d
+                        try:
+                            st = dp.lstat()
+                        except OSError:
+                            continue
+                        if not stat.S_ISDIR(st.st_mode):
+                            continue
+                        if skip_fn(rel_parts + (d,), d):
+                            continue
+                        kept_dirs.append(d)
+                        arc = posixpath.join(".", *(rel_parts + (d,)))
+                        ti = tarfile.TarInfo(arc)
+                        ti.type = tarfile.DIRTYPE
+                        ti.mode = stat.S_IMODE(st.st_mode) or 0o755
+                        ti.mtime = int(st.st_mtime)
+                        count += 1
+                        if count > max_members:
+                            raise ValueError(f"archive exceeds {max_members} members")
+                        tf.addfile(ti)
+                    dirs[:] = kept_dirs
+
+                    for fn in sorted(files):
+                        fp = root_p / fn
+                        if skip_fn(rel_parts + (fn,), fn):
+                            continue
+                        try:
+                            st = fp.lstat()
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            # Skip symlinks, sockets, FIFOs, device nodes.
+                            continue
+
+                        read_path = fp
+                        if kind == "hermes" and fn.endswith(".db"):
+                            snap = db_stage / rel_root / fn
+                            try:
+                                _snapshot_sqlite(fp, snap)
+                                read_path = snap
+                                st = snap.stat()
+                            except sqlite3.Error:
+                                # Non-SQLite .db file: fall back to direct regular-file read.
+                                read_path = fp
+
+                        count += 1
+                        if count > max_members:
+                            raise ValueError(f"archive exceeds {max_members} members")
+                        total += st.st_size
+                        if total > max_bytes:
+                            raise ValueError(f"archive exceeds {max_bytes} uncompressed bytes")
+
+                        arc = posixpath.join(".", *(rel_parts + (fn,)))
+                        ti = tarfile.TarInfo(arc)
+                        ti.size = st.st_size
+                        ti.mode = stat.S_IMODE(st.st_mode)
+                        ti.mtime = int(st.st_mtime)
+                        with open(read_path, "rb") as fh:
+                            tf.addfile(ti, fh)
+
+    # Verify the finished archive through true gzip EOF before reporting success.
+    validate_archive(dest, max_bytes, max_members)
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        sys.stderr.write("usage: hs-state-archive <create-hermes|create-workspace|validate|extract> ...\n")
+        return 2
+    cmd = sys.argv[1]
+    try:
+        if cmd == "create-hermes":
+            src, dst = Path(sys.argv[2]), Path(sys.argv[3])
+            max_b = int(sys.argv[4]) if len(sys.argv) > 4 else 268435456
+            max_m = int(sys.argv[5]) if len(sys.argv) > 5 else 10000
+            create_archive(src, dst, "hermes", max_b, max_m)
+        elif cmd == "create-workspace":
+            src, dst = Path(sys.argv[2]), Path(sys.argv[3])
+            max_b = int(sys.argv[4]) if len(sys.argv) > 4 else 134217728
+            max_m = int(sys.argv[5]) if len(sys.argv) > 5 else 10000
+            create_archive(src, dst, "workspace", max_b, max_m)
+        elif cmd == "validate":
+            arc = Path(sys.argv[2])
+            max_b = int(sys.argv[3]) if len(sys.argv) > 3 else 268435456
+            max_m = int(sys.argv[4]) if len(sys.argv) > 4 else 10000
+            validate_archive(arc, max_b, max_m)
+        elif cmd == "extract":
+            arc, dst = Path(sys.argv[2]), Path(sys.argv[3])
+            max_b = int(sys.argv[4]) if len(sys.argv) > 4 else 268435456
+            max_m = int(sys.argv[5]) if len(sys.argv) > 5 else 10000
+            extract_archive(arc, dst, max_b, max_m)
+        else:
+            sys.stderr.write(f"hs-state-archive: unknown command {cmd!r}\n")
+            return 2
+    except (ValueError, tarfile.TarError, EOFError, OSError) as exc:
+        sys.stderr.write(f"hs-state-archive: {exc}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

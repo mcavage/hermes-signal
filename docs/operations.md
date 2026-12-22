@@ -20,7 +20,7 @@ If either archive can't be restored, it is kept as `<archive>.unrestored-<timest
 Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
 
 ```bash
-sbx --cloud exec hermes-signal hermes-signal save
+sbx --cloud exec hermes-signal hermes-signal save --strict
 sbx --cloud stop hermes-signal     # wait until status is stopped
 sbx --cloud rm --force hermes-signal
 ```
@@ -70,7 +70,7 @@ Run from the sandbox admin shell (`sbx exec -it <name> bash` or `sbx --cloud exe
 | Portable backup / restore | `hermes-signal backup [out.tar.gz]` · `hermes-signal restore <archive.tar.gz>` |
 | Logs | `hermes-signal logs gateway\|signal\|browser\|bootstrap\|autoupdate\|<sidecar>` |
 | Restart | `hermes gateway restart` · `hermes-signal restart signal\|browser\|gateway\|autoupdate\|<sidecar>\|all` |
-| Pluggable sidecars | `hermes-signal sidecar list\|add\|remove\|exec` (see [`docs/sidecars.md`](sidecars.md)) |
+| Mixin sidecars | `hermes-signal sidecar list\|exec` (see [`docs/sidecars.md`](sidecars.md)) |
 | Forget local Signal link | `hermes-signal reset` |
 | Container shell / debug | `hermes-containers status \| logs <role> \| shell <role> \| check` |
 
