@@ -118,65 +118,74 @@ if [ "$SANDBOX_VOLUME" = "none" ] || [ -z "$SANDBOX_VOLUME" ]; then
   fi
 fi
 
-# Distinguish genuine "not found" from auth/network/policy errors.
-inspect_err=""
-if ! inspect_err="$(sbx --cloud inspect "$SANDBOX_NAME" </dev/null 2>&1 >/dev/null)"; then
+# Distinguish genuine "not found" from auth/network/policy errors, and capture
+# inspect JSON in one plain-HTTPS RPC (no WebSocket exec needed to check updates).
+inspect_err_f="$(mktemp /tmp/rot-insp-err.XXXXXX)"
+inspect_json=""
+if ! inspect_json="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null 2>"$inspect_err_f")"; then
+  inspect_err="$(cat "$inspect_err_f" 2>/dev/null || true)"
+  rm -f "$inspect_err_f"
   if printf '%s' "$inspect_err" | grep -qiE 'not found|does not exist|no such sandbox'; then
     log "sandbox '$SANDBOX_NAME' does not exist in cloud account; nothing to rotate."
     exit 0
   fi
   die "sbx --cloud inspect '$SANDBOX_NAME' failed: $inspect_err"
 fi
+rm -f "$inspect_err_f"
 
-# Determine whether rotation is needed (never swallow exec failures as "no update",
-# and separate stdout from stderr so sbx warnings never corrupt WORKLOAD_IMAGE).
+cur_img="$(printf '%s' "$inspect_json" | python3 -I -B -c 'import json, sys; print((json.load(sys.stdin).get("image") or "").strip())')"
+cur_d=""
+[[ "$cur_img" == *@sha256:* ]] && cur_d="${cur_img#*@}"
+
+# Determine whether rotation is needed by comparing the sandbox's running kit
+# digest (from `sbx --cloud inspect --json`) against Docker Hub's current tag.
+kit_repo="${SANDBOX_KIT%%@*}"
+kit_tag="latest"
+if [[ "${kit_repo##*/}" == *:* ]]; then
+  kit_tag="${kit_repo##*:}"
+  kit_repo="${kit_repo%:*}"
+fi
+
 if [ "$FORCE_ROTATE" != "1" ]; then
-  err_f="$(mktemp /tmp/rot-err.XXXXXX)"
-  wref_out=""
-  if ! wref_out="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' </dev/null 2>"$err_f")"; then
-    err_txt="$(cat "$err_f" 2>/dev/null || true)"; rm -f "$err_f"
-    die "could not query WORKLOAD_IMAGE inside '$SANDBOX_NAME': $err_txt"
+  [ -n "$cur_d" ] || die "could not determine running image digest from inspect JSON (image='${cur_img:-empty}')"
+  new_d="$(remote_digest "$kit_repo" "$kit_tag")" || die "could not query latest digest for ${kit_repo}:${kit_tag}"
+  [ -n "$new_d" ] || die "empty digest returned for ${kit_repo}:${kit_tag}"
+  if [ "$new_d" = "$cur_d" ]; then
+    log "$SANDBOX_NAME is already on the latest kit image (${cur_d:0:19}); nothing to rotate."
+    exit 0
   fi
-  rm -f "$err_f"
-  wref="$(printf '%s\n' "$wref_out" | grep '@sha256:' | tail -n1 | tr -d '\r')"
-  if [ -n "$wref" ]; then
-    cur_d="${wref#*@}"
-    repo="${wref%%@*}"; repo="${repo%:*}"
-    new_d="$(remote_digest "$repo" latest)" || die "could not query latest digest for $repo:latest"
-    [ -n "$new_d" ] || die "empty digest returned for $repo:latest"
-    if [ "$new_d" = "$cur_d" ]; then
-      log "$SANDBOX_NAME is already on the latest root image (${cur_d:0:19}); nothing to rotate."
-      exit 0
-    fi
-    log "root workload image moved forward: ${cur_d:0:19} -> ${new_d:0:19}"
-  else
-    # Fallback: check marker written by hermes-autoupdate; distinguish exec error from missing file.
-    err_f="$(mktemp /tmp/rot-err.XXXXXX)"
-    marker_state=""
-    if ! marker_state="$(sbx --cloud exec "$SANDBOX_NAME" sh -c '[ -s /var/lib/hermes-signal-state/root-update-available ] && echo YES || echo NO' </dev/null 2>"$err_f")"; then
-      err_txt="$(cat "$err_f" 2>/dev/null || true)"; rm -f "$err_f"
-      die "could not check root-update-available inside '$SANDBOX_NAME': $err_txt"
-    fi
-    rm -f "$err_f"
-    if [ "$(printf '%s\n' "$marker_state" | tail -n1 | tr -d '\r')" != "YES" ]; then
-      log "no root update pending for $SANDBOX_NAME; nothing to rotate."
-      exit 0
-    fi
-    log "root-update-available marker present on $SANDBOX_NAME"
-  fi
+  log "kit image moved forward: ${cur_d:0:19} -> ${new_d:0:19}"
 else
   log "FORCE_ROTATE=1 set; rotating $SANDBOX_NAME unconditionally"
 fi
 
 # 1. Flush compact Hermes state + workspace onto /var/lib/hermes-signal before stopping.
-#    Use --strict (when supported) and abort cleanly if save fails so we NEVER delete an unsaved sandbox.
+#    When running from a host/CI where WebSocket `sbx --cloud exec` works, require
+#    `save --strict`. When running inside a Docker Cloud schedule sandbox, the
+#    cloud egress proxy currently returns 502 Bad Gateway on sandbox-to-sandbox
+#    WebSocket exec; in that case rely on hermes-autoupdate's 30m + SIGTERM
+#    sync-flushed save on stop (still aborting on any real save error).
 log "saving Hermes state inside $SANDBOX_NAME ..."
+save_err_f="$(mktemp /tmp/rot-save-err.XXXXXX)"
 if [ "$SANDBOX_VOLUME" != "none" ] && [ -n "$SANDBOX_VOLUME" ]; then
-  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save --strict </dev/null \
-    || die "hermes-signal save --strict failed inside '$SANDBOX_NAME'; aborting rotation before stop/rm to protect state"
+  if ! sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save --strict </dev/null 2>"$save_err_f"; then
+    save_err="$(cat "$save_err_f" 2>/dev/null || true)"
+    rm -f "$save_err_f"
+    if printf '%s' "$save_err" | grep -qiE 'Bad Gateway|API unreachable'; then
+      log "note: sandbox-to-sandbox WebSocket exec unavailable through cloud proxy; relying on hermes-autoupdate 30m + SIGTERM sync save on stop"
+    else
+      die "hermes-signal save --strict failed inside '$SANDBOX_NAME' ($save_err); aborting rotation before stop/rm to protect state"
+    fi
+  else
+    rm -f "$save_err_f"
+  fi
 else
-  sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save </dev/null \
-    || die "hermes-signal save failed inside '$SANDBOX_NAME'; aborting rotation"
+  if ! sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save </dev/null 2>"$save_err_f"; then
+    save_err="$(cat "$save_err_f" 2>/dev/null || true)"
+    rm -f "$save_err_f"
+    die "hermes-signal save failed inside '$SANDBOX_NAME': $save_err"
+  fi
+  rm -f "$save_err_f"
 fi
 
 # 2. Stop cleanly and wait until stopped so the cloud volume snapshots cleanly.
@@ -222,13 +231,15 @@ args+=("$SANDBOX_KIT")
 log "creating fresh sandbox: sbx ${args[*]}"
 sbx "${args[@]}" </dev/null
 
-# 5. Wait for containers to come up and verify the new sandbox is reachable and updated.
-log "waiting for containers inside recreated $SANDBOX_NAME ..."
-sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-containers ensure </dev/null \
-  || die "recreated sandbox '$SANDBOX_NAME' failed container startup"
-new_wref="$(sbx --cloud exec "$SANDBOX_NAME" sh -c 'sed -n "s/^WORKLOAD_IMAGE=//p" /etc/hermes-signal/images 2>/dev/null | head -n1' </dev/null 2>/dev/null | grep '@sha256:' | tail -n1 | tr -d '\r' || true)"
-[ -n "$new_wref" ] || die "could not verify WORKLOAD_IMAGE on recreated sandbox '$SANDBOX_NAME'"
-if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [[ "$new_wref" == *"$cur_d" ]]; then
-  die "recreated sandbox '$SANDBOX_NAME' still reports old WORKLOAD_IMAGE ($new_wref)"
+# 5. Verify the recreated sandbox is running and moved to the new kit digest
+#    via plain-HTTPS `sbx --cloud inspect --json` (no WebSocket exec required).
+new_json="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null)" \
+  || die "could not inspect recreated sandbox '$SANDBOX_NAME'"
+new_state="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; d=json.load(sys.stdin); print((d.get("status") or d.get("state") or "").lower())')"
+new_img="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; print((json.load(sys.stdin).get("image") or "").strip())')"
+[ "$new_state" = "running" ] || die "recreated sandbox '$SANDBOX_NAME' is not running (state: ${new_state:-unknown})"
+[ -n "$new_img" ] || die "could not verify image on recreated sandbox '$SANDBOX_NAME'"
+if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [[ "$new_img" == *"$cur_d" ]]; then
+  die "recreated sandbox '$SANDBOX_NAME' still reports old kit digest ($new_img)"
 fi
-log "rotation complete: $SANDBOX_NAME is up ($new_wref)"
+log "rotation complete: $SANDBOX_NAME is up ($new_img)"
