@@ -40,6 +40,11 @@ SANDBOX_STATIC_MCP="${SANDBOX_STATIC_MCP:-}"
 FORCE_ROTATE="${FORCE_ROTATE:-0}"
 ALLOW_EPHEMERAL_ROTATE="${ALLOW_EPHEMERAL_ROTATE:-0}"
 
+# Checksum-pinned sbx CLI release (auto-bumped by scripts/bump-deps.py).
+SBX_VERSION="${SBX_VERSION:-v0.57.0}"
+SBX_AMD64_SHA256="115ff8ba8d12d5fab74e82191ca21219acb34f203674c11f6eef71ed745c6089"
+SBX_ARM64_SHA256="1de54a3b0beb65ab00305b995ac11255e50f9b761a23ee542f18e97319575e1c"
+
 log() { printf '%s rotate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { echo "rotate: ERROR: $*" >&2; exit 1; }
 
@@ -47,33 +52,20 @@ ensure_sbx() {
   if command -v sbx >/dev/null 2>&1; then
     return 0
   fi
-  local arch base_url tarball url csum_url tmp bin expected actual
+  local arch tarball url tmp bin expected actual
   case "$(uname -m)" in
-    x86_64|amd64)  arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
+    x86_64|amd64)  arch=amd64; expected="$SBX_AMD64_SHA256" ;;
+    aarch64|arm64) arch=arm64; expected="$SBX_ARM64_SHA256" ;;
     *) die "unsupported architecture: $(uname -m)" ;;
   esac
   tmp="$(mktemp -d /tmp/sbx-install.XXXXXX)"
-  base_url="https://github.com/docker/sbx-releases/releases/latest/download"
   tarball="DockerSandboxes-linux-${arch}.tar.gz"
-  url="${base_url}/${tarball}"
-  csum_url="${base_url}/checksums.txt"
-  log "downloading sbx CLI (${arch}) from $url"
+  url="https://github.com/docker/sbx-releases/releases/download/${SBX_VERSION}/${tarball}"
+  log "downloading sbx CLI ${SBX_VERSION} (${arch}) from $url"
   curl -fsSL --retry 3 -o "$tmp/$tarball" "$url"
-  if curl -fsSL --retry 2 -o "$tmp/checksums.txt" "$csum_url" 2>/dev/null; then
-    expected="$(awk -v f="$tarball" '$2 == f || $2 == ("*" f) { print $1; exit }' "$tmp/checksums.txt")"
-    if [ -n "$expected" ]; then
-      actual="$(sha256sum "$tmp/$tarball" | awk '{print $1}')"
-      [ "$actual" = "$expected" ] || { rm -rf "$tmp"; die "sbx tarball checksum mismatch (expected $expected, got $actual)"; }
-      log "verified sbx CLI SHA-256 ($expected)"
-    elif [ "${ALLOW_UNVERIFIED_SBX:-0}" != "1" ]; then
-      rm -rf "$tmp"
-      die "sbx tarball '$tarball' missing from checksums.txt (set ALLOW_UNVERIFIED_SBX=1 to override)"
-    fi
-  elif [ "${ALLOW_UNVERIFIED_SBX:-0}" != "1" ]; then
-    rm -rf "$tmp"
-    die "could not fetch sbx checksums.txt from $csum_url (set ALLOW_UNVERIFIED_SBX=1 to override)"
-  fi
+  actual="$(sha256sum "$tmp/$tarball" | awk '{print $1}')"
+  [ "$actual" = "$expected" ] || { rm -rf "$tmp"; die "sbx tarball checksum mismatch (expected $expected, got $actual)"; }
+  log "verified sbx CLI SHA-256 ($expected)"
   tar -xzf "$tmp/$tarball" -C "$tmp"
   bin="$(find "$tmp" -type f -name sbx -perm -u+x | head -n 1)"
   [ -n "$bin" ] || { rm -rf "$tmp"; die "sbx binary not found in release archive"; }

@@ -254,6 +254,38 @@ def bump_docker_inference(dry_run: bool) -> str | None:
     return f"- `docker/inference`: `{cur}` -> `{latest}` (`kit-set/hermes-signal-with-inference.yaml`)"
 
 
+def bump_sbx(dry_run: bool) -> str | None:
+    path = ROOT / "scripts/rotate-cloud-sandbox.sh"
+    text = path.read_text()
+    m = re.search(r'^SBX_VERSION="\$\{SBX_VERSION:-(v[^}]+)\}"$', text, re.M)
+    if not m:
+        return None
+    cur = m.group(1)
+
+    rel = _gh_latest_release("docker/sbx-releases")
+    new = rel["tag_name"]
+    if not _is_newer(new, cur):
+        return None
+
+    assets = rel.get("assets", [])
+    amd64_sha = _asset_sha256(assets, "DockerSandboxes-linux-amd64.tar.gz")
+    arm64_sha = _asset_sha256(assets, "DockerSandboxes-linux-arm64.tar.gz")
+    if not amd64_sha or not arm64_sha:
+        print(f"sbx {new}: linux amd64/arm64 assets not ready; skipping", file=sys.stderr)
+        return None
+
+    updated = re.sub(
+        r'^(SBX_VERSION="\$\{SBX_VERSION:-)v[^}]+(\}")$',
+        rf"\g<1>{new}\g<2>",
+        text, count=1, flags=re.M,
+    )
+    updated = re.sub(r'^(SBX_AMD64_SHA256=")[^"]+(")$', rf"\g<1>{amd64_sha}\g<2>", updated, count=1, flags=re.M)
+    updated = re.sub(r'^(SBX_ARM64_SHA256=")[^"]+(")$', rf"\g<1>{arm64_sha}\g<2>", updated, count=1, flags=re.M)
+    if not dry_run:
+        path.write_text(updated)
+    return f"- `sbx` CLI (rotator): `{cur}` -> `{new}` (`scripts/rotate-cloud-sandbox.sh`)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="Report available bumps without modifying files")
@@ -262,7 +294,7 @@ def main() -> int:
 
     changes: list[str] = []
     errors: list[str] = []
-    for fn in (bump_signal, bump_lightpanda, bump_gog, bump_docker_inference):
+    for fn in (bump_signal, bump_lightpanda, bump_gog, bump_sbx, bump_docker_inference):
         try:
             note = fn(args.dry_run)
             if note:

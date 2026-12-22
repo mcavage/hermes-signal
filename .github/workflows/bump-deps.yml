@@ -46,7 +46,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add base/Dockerfile.signal base/Dockerfile.lightpanda examples/sidecars/gog/Dockerfile kit-set/hermes-signal-with-inference.yaml
+          git add base/Dockerfile.signal base/Dockerfile.lightpanda examples/sidecars/gog/Dockerfile kit-set/hermes-signal-with-inference.yaml scripts/rotate-cloud-sandbox.sh
           git commit -m "chore(deps): bump pinned upstream versions"
           head_sha="$(git rev-parse HEAD)"
           git push --force origin "$branch"
