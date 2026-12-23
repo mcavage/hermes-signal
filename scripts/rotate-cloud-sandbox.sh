@@ -209,37 +209,86 @@ log "removing stopped sandbox $SANDBOX_NAME ..."
 sbx --cloud rm --force "$SANDBOX_NAME" </dev/null
 
 # 4. Recreate detached on the latest kit with the same volume, shape, TTL, and kit args.
-args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
-[ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
-if [ -n "$SANDBOX_KIT_ARGS" ]; then
-  while IFS= read -r kv; do
-    [ -n "$kv" ] && args+=(--kit-arg "$kv")
-  done < <(split_list "$SANDBOX_KIT_ARGS")
-fi
-if [ -n "$SANDBOX_ALLOW_NETWORK" ]; then
-  while IFS= read -r host; do
-    [ -n "$host" ] && args+=(--allow-network "$host")
-  done < <(split_list "$SANDBOX_ALLOW_NETWORK")
-fi
-if [ -n "$SANDBOX_STATIC_MCP" ]; then
-  while IFS= read -r srv; do
-    [ -n "$srv" ] && args+=(--static-mcp "$srv")
-  done < <(split_list "$SANDBOX_STATIC_MCP")
-fi
-args+=("$SANDBOX_KIT")
+build_run_args() {
+  local include_mcp="${1:-1}"
+  run_args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
+  [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && run_args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
+  if [ -n "$SANDBOX_KIT_ARGS" ]; then
+    while IFS= read -r kv; do
+      [ -n "$kv" ] && run_args+=(--kit-arg "$kv")
+    done < <(split_list "$SANDBOX_KIT_ARGS")
+  fi
+  if [ -n "$SANDBOX_ALLOW_NETWORK" ]; then
+    while IFS= read -r host; do
+      [ -n "$host" ] && run_args+=(--allow-network "$host")
+    done < <(split_list "$SANDBOX_ALLOW_NETWORK")
+  fi
+  if [ "$include_mcp" = "1" ] && [ -n "$SANDBOX_STATIC_MCP" ]; then
+    while IFS= read -r srv; do
+      [ -n "$srv" ] && run_args+=(--static-mcp "$srv")
+    done < <(split_list "$SANDBOX_STATIC_MCP")
+  fi
+  run_args+=("$SANDBOX_KIT")
+}
 
-log "creating fresh sandbox: sbx ${args[*]}"
-sbx "${args[@]}" </dev/null
+# Retry creation with brief backoff: cloud volume detach / Included-shape slot
+# release can lag a few seconds behind `sbx --cloud rm --force`. If --static-mcp
+# fails (e.g. a broken upstream catalog server), fall back to recreating without
+# --static-mcp so the sandbox is NEVER left deleted overnight.
+created=0
+mcp_degraded=0
+run_err=""
+build_run_args 1
+for attempt in 1 2 3; do
+  log "creating fresh sandbox (attempt $attempt/3): sbx ${run_args[*]}"
+  err_f="$(mktemp /tmp/rot-run-err.XXXXXX)"
+  if sbx "${run_args[@]}" </dev/null 2>"$err_f"; then
+    rm -f "$err_f"
+    created=1
+    break
+  fi
+  run_err="$(cat "$err_f" 2>/dev/null || true)"
+  rm -f "$err_f"
+  log "attempt $attempt/3 failed: $run_err"
+  [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+done
+
+if [ "$created" != "1" ] && [ -n "$SANDBOX_STATIC_MCP" ]; then
+  log "WARNING: recreating '$SANDBOX_NAME' without --static-mcp after MCP-enabled creation failed"
+  build_run_args 0
+  err_f="$(mktemp /tmp/rot-run-err.XXXXXX)"
+  if sbx "${run_args[@]}" </dev/null 2>"$err_f"; then
+    rm -f "$err_f"
+    created=1
+    mcp_degraded=1
+  else
+    run_err="$(cat "$err_f" 2>/dev/null || true)"
+    rm -f "$err_f"
+  fi
+fi
+
+[ "$created" = "1" ] || die "could not recreate sandbox '$SANDBOX_NAME': $run_err"
 
 # 5. Verify the recreated sandbox is running and moved to the new kit digest
 #    via plain-HTTPS `sbx --cloud inspect --json` (no WebSocket exec required).
-new_json="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null)" \
-  || die "could not inspect recreated sandbox '$SANDBOX_NAME'"
-new_state="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; d=json.load(sys.stdin); print((d.get("status") or d.get("state") or "").lower())')"
-new_img="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; print((json.load(sys.stdin).get("image") or "").strip())')"
+new_state=""
+new_img=""
+for _ in $(seq 1 20); do
+  new_json="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null 2>/dev/null || true)"
+  if [ -n "$new_json" ]; then
+    new_state="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; d=json.load(sys.stdin); print((d.get("status") or d.get("state") or "").lower())' 2>/dev/null || true)"
+    new_img="$(printf '%s' "$new_json" | python3 -I -B -c 'import json, sys; print((json.load(sys.stdin).get("image") or "").strip())' 2>/dev/null || true)"
+    [ "$new_state" = "running" ] && [ -n "$new_img" ] && break
+  fi
+  sleep 3
+done
 [ "$new_state" = "running" ] || die "recreated sandbox '$SANDBOX_NAME' is not running (state: ${new_state:-unknown})"
 [ -n "$new_img" ] || die "could not verify image on recreated sandbox '$SANDBOX_NAME'"
 if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [[ "$new_img" == *"$cur_d" ]]; then
   die "recreated sandbox '$SANDBOX_NAME' still reports old kit digest ($new_img)"
+fi
+if [ "$mcp_degraded" = "1" ]; then
+  log "WARNING: $SANDBOX_NAME is up ($new_img) WITHOUT --static-mcp ($SANDBOX_STATIC_MCP)"
+  exit 1
 fi
 log "rotation complete: $SANDBOX_NAME is up ($new_img)"
