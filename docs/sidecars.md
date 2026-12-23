@@ -39,4 +39,4 @@ hermes-signal restart <name>
 
 > **Note for remote MCP servers (Cloudflare, Notion, Linear, etc.):** you don't need a sidecar — `hermes-signal` automatically wires Docker Sandboxes' MCP gateway into `~/.hermes/config.yaml` and disables Nous Portal's `connections` toolset by default. Pass `--static-mcp <catalog-id>` for predefined cloud catalog servers (or `sbx mcp add <name> --url <url>` locally), launch from the Docker Cloud Console UI for custom OAuth URLs like `https://mcp.cloudflare.com/mcp`, or use `sbx --cloud secret set-custom` + `--allow-network <host>:443` for CLI-managed proxy-injected bearer auth.
 
-See [`examples/sidecars/gog/`](../examples/sidecars/gog/) for a complete Google Workspace (`gog`) mixin kit and reusable CLI bridge.
+See [`examples/sidecars/gog/`](../examples/sidecars/gog/) (Google Workspace) and [`examples/sidecars/wrangler/`](../examples/sidecars/wrangler/) (read-only Cloudflare Workers) for complete mixin kits using the reusable CLI bridge.

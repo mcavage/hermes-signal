@@ -1,0 +1,64 @@
+# syntax=docker/sandbox-kit:3
+#
+# Example sbx mixin kit that adds an isolated read-only Cloudflare Wrangler
+# sidecar to any hermes-signal sandbox:
+#   - Opens only Cloudflare API & tail hosts in the sandbox network policy
+#   - Installs /etc/hermes-signal/sidecars.d/wrangler.conf (root-owned, unreachable by Hermes)
+#   - Tells Hermes that read-only `wrangler` is available on PATH
+#
+# Compose it via `--kit docker.io/<your-user>/hermes-wrangler-mixin:latest`
+# alongside `mcavage/hermes-signal:latest` (or inside your own kind: set kit).
+schemaVersion: "3"
+kind: mixin
+displayName: Cloudflare Wrangler (read-only) sidecar for Hermes
+description: >-
+  Runs Cloudflare Wrangler in an isolated DHI Node sidecar container
+  (hs-wrangler) with a strict read-only subcommand allowlist so Cloudflare
+  credentials stay out of hs-hermes while Hermes can inspect Workers
+  deployments, versions, bindings, and live tail logs.
+version: "1.0.0"
+licenses: [MIT]
+
+integrates: [hermes-signal]
+
+args:
+  wranglerImage:
+    default: docker.io/REPLACE_ME/hermes-sidecar-wrangler:latest
+    description: Multi-arch image built from examples/sidecars/wrangler/Dockerfile
+    buildArg: WRANGLER_IMAGE
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow: []
+      runtime:
+        allow:
+          - api.cloudflare.com:443
+          - dash.cloudflare.com:443
+          - tail.developers.workers.dev:443
+
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &ctx
+      filename: AGENTS.md
+      directory: /home/agent
+      content: |
+        ## Cloudflare Workers (`wrangler` read-only sidecar)
+
+        - The `wrangler` CLI is available on `PATH` (backed by an isolated
+          sidecar container `hs-wrangler`).
+        - Only read-only inspection commands are allowed over the bridge:
+          `wrangler whoami`, `wrangler deployments list --name <worker>`,
+          `wrangler deployments view <id> --name <worker>`,
+          `wrangler versions list --name <worker>`,
+          `wrangler versions view <id> --name <worker>`,
+          `wrangler tail <worker> --format json`, `wrangler secret list --name <worker>`,
+          `wrangler d1 list`, `wrangler kv namespace list`, `wrangler r2 bucket list`,
+          `wrangler pages deployment list --project-name <project>`.
+        - Cloudflare credentials live inside `hs-wrangler` and are unreachable
+          from here; mutating commands (`deploy`, `delete`, `rollback`,
+          `secret put`, `login`, `logout`) are blocked at the bridge.
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *ctx

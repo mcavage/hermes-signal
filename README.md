@@ -65,7 +65,7 @@ sbx --cloud exec hermes-signal hermes-signal doctor
   - **Custom OAuth remote MCP servers** (e.g. Cloudflare's unified `https://mcp.cloudflare.com/mcp`): add the URL in **Docker Cloud Console → MCP → Add a server**, then launch `mcavage/hermes-signal:latest` from the Console UI with that server selected under **Tools** (`sbx --cloud` CLI only resolves hosted catalog IDs today).
   - **Custom remote MCP via CLI + nightly rotator (zero secrets in `hs-hermes`):** store a scoped token with `sbx --cloud secret set-custom --host <host> --header Authorization --format 'Bearer %s' --placeholder <sentinel> --value-stdin` and pass `--allow-network <host>:443`.
   - **Local sandbox:** `sbx mcp add <name> --url <url>` (OAuth supported natively), then `sbx run --static-mcp <name> mcavage/hermes-signal:latest`.
-- **Isolated CLI / service sidecars (`gog`, `o365`, etc.):** compose an `sbx` mixin kit that drops `/etc/hermes-signal/sidecars.d/<name>.conf` (see [`docs/sidecars.md`](docs/sidecars.md) and [`examples/sidecars/gog/`](examples/sidecars/gog/)).
+- **Isolated CLI / service sidecars (`gog`, `wrangler`, `o365`, etc.):** compose an `sbx` mixin kit that drops `/etc/hermes-signal/sidecars.d/<name>.conf` (see [`docs/sidecars.md`](docs/sidecars.md), [`examples/sidecars/gog/`](examples/sidecars/gog/), and [`examples/sidecars/wrangler/`](examples/sidecars/wrangler/)).
 
 ## Honest boundaries
 

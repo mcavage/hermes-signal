@@ -35,7 +35,8 @@ for f in \
   scripts/setup-rotator.sh \
   scripts/rotate-cloud-sandbox.sh \
   scripts/smoke.sh \
-  examples/sidecars/gog/entrypoint.sh; do
+  examples/sidecars/gog/entrypoint.sh \
+  examples/sidecars/wrangler/entrypoint.sh; do
   bash -n "$f" || fail "bash -n $f"
 done
 pass "all shell scripts pass bash -n"
@@ -202,6 +203,55 @@ try:
             assert px.returncode == 126 and "403" in px.stderr, (argv, px)
 finally:
     srv.terminate(); srv.wait(timeout=5)
+
+# Multi-word CLI_ALLOW_SUBCOMMANDS + CLI_DENY_FLAGS (wrangler read-only contract)
+s2 = socket.socket(); s2.bind(("127.0.0.1", 0)); port2 = s2.getsockname()[1]; s2.close()
+env_ro = os.environ.copy()
+env_ro.update({
+    "CLI_BIN": "/bin/echo",
+    "CLI_PORT": str(port2),
+    "CLI_ALLOW_SUBCOMMANDS": "whoami,deployments list,kv namespace list",
+    "CLI_DENY_SUBCOMMANDS": "login,deploy,delete,execute",
+    "CLI_DENY_FLAGS": "-c,--config,--inspector-port",
+    "HS_BRIDGE_TOKEN": token,
+    "HS_ALLOWED_CLIENT_IP": "127.0.0.1",
+})
+srv2 = subprocess.Popen([sys.executable, "-I", "-B", "examples/sidecars/cli-bridge/cli-bridge-server.py"], env=env_ro, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    ready = False
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port2), timeout=0.2):
+                ready = True
+                break
+        except OSError:
+            time.sleep(0.1)
+    assert ready, "cli-bridge-server (ro) did not bind port"
+    with tempfile.TemporaryDirectory() as td:
+        shim = os.path.join(td, "wrangler")
+        shutil.copy("base/bin/hs-cli-shim", shim)
+        os.chmod(shim, 0o755)
+        authed = dict(os.environ, HS_CLI_SHIM_WRANGLER=f"http://127.0.0.1:{port2}/exec", HS_CLI_TOKEN_WRANGLER=token)
+
+        for ok_argv in (["whoami"], ["deployments", "list", "--name", "wildcare-bot"], ["kv", "namespace", "list"]):
+            p = subprocess.run([shim, *ok_argv], env=authed, capture_output=True, text=True)
+            assert p.returncode == 0 and p.stdout.strip() == " ".join(ok_argv), (ok_argv, p)
+
+        for bad_argv in (
+            ["deploy"],
+            ["deployments", "delete", "123"],
+            ["login"],
+            ["--config", "/tmp/evil.toml", "deployments", "list"],
+            ["deployments", "list", "--config", "/tmp/evil.toml"],
+            ["deployments", "list", "--config=/tmp/evil.toml"],
+            ["deployments", "list", "-c", "/tmp/evil.toml"],
+            ["whoami", "--inspector-port=9229"],
+            ["d1", "execute", "db"],
+        ):
+            p = subprocess.run([shim, *bad_argv], env=authed, capture_output=True, text=True)
+            assert p.returncode == 126 and "403" in p.stderr, (bad_argv, p)
+finally:
+    srv2.terminate(); srv2.wait(timeout=5)
 PY
 pass "cli-bridge + hs-cli-shim auth & policy tests passed"
 
@@ -224,6 +274,12 @@ sidecar_load gog
 [ "$SC_IMAGE" = "docker.io/test/gog:latest" ] || fail "inline comment strip IMAGE"
 [ "$SC_DATA_MOUNT" = "/data" ] || fail "inline comment strip DATA_MOUNT"
 [ "$SC_PORT" = "8080" ] || fail "default CLI_SHIM port"
+
+sidecar_load gog "$ROOT/examples/sidecars/gog/kit/gog.conf"
+[ "${SC_CLI_SHIMS[0]}" = "gog" ] || fail "example gog.conf CLI_SHIM"
+sidecar_load wrangler "$ROOT/examples/sidecars/wrangler/kit/wrangler.conf"
+[ "${SC_CLI_SHIMS[0]}" = "wrangler" ] || fail "example wrangler.conf CLI_SHIM"
+[ "$SC_USER" = "1003:1003" ] || fail "example wrangler.conf USER"
 
 printf 'IMAGE=alpine\nUNKNOWN_KEY=foo\n' > "$tmp/bad-key.conf"
 assert_fails "unknown sidecar key" sidecar_load bad "$tmp/bad-key.conf"

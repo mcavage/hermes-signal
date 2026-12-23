@@ -220,6 +220,24 @@ def bump_gog(dry_run: bool) -> str | None:
     return f"- `gogcli` (example sidecar): `{cur}` -> `{new}` (`examples/sidecars/gog/Dockerfile`)"
 
 
+def bump_wrangler(dry_run: bool) -> str | None:
+    path = ROOT / "examples/sidecars/wrangler/Dockerfile"
+    if not path.is_file():
+        return None
+    text = path.read_text()
+    cur = _get_arg(text, "WRANGLER_VERSION")
+    if not cur:
+        return None
+    data = json.loads(_http_get("https://registry.npmjs.org/wrangler/latest").decode("utf-8"))
+    new = (data.get("version") or "").strip()
+    if not new or not _is_newer(new, cur):
+        return None
+    updated = _set_arg(text, "WRANGLER_VERSION", new)
+    if not dry_run:
+        path.write_text(updated)
+    return f"- `wrangler` (example sidecar): `{cur}` -> `{new}` (`examples/sidecars/wrangler/Dockerfile`)"
+
+
 def bump_docker_inference(dry_run: bool) -> str | None:
     path = ROOT / "kit-set/hermes-signal-with-inference.yaml"
     text = path.read_text()
@@ -294,7 +312,7 @@ def main() -> int:
 
     changes: list[str] = []
     errors: list[str] = []
-    for fn in (bump_signal, bump_lightpanda, bump_gog, bump_sbx, bump_docker_inference):
+    for fn in (bump_signal, bump_lightpanda, bump_gog, bump_wrangler, bump_sbx, bump_docker_inference):
         try:
             note = fn(args.dry_run)
             if note:

@@ -10,8 +10,10 @@ subcommand allow/deny policies.
 Environment variables:
   CLI_BIN               Absolute path to the wrapped CLI binary (required)
   CLI_PORT              HTTP listen port (default: 8080)
-  CLI_DENY_SUBCOMMANDS  Comma-separated subcommands to block (e.g. "auth,logout")
-  CLI_ALLOW_SUBCOMMANDS Optional comma-separated allowlist of first-arg subcommands
+  CLI_DENY_SUBCOMMANDS  Comma-separated subcommands/prefixes to block (e.g. "auth,logout,deploy")
+  CLI_ALLOW_SUBCOMMANDS Optional comma-separated allowlist of leading subcommand prefixes
+                        (single words like "whoami" or multi-word prefixes like "deployments list")
+  CLI_DENY_FLAGS        Optional comma-separated flags to block (e.g. "-c,--config")
   CLI_TIMEOUT_SECS      Max seconds per invocation (default: 120)
   CLI_MAX_OUTPUT_BYTES  Max bytes captured for stdout/stderr each (default: 4194304)
   CLI_MAX_CONCURRENT    Max concurrent subprocesses (default: 4)
@@ -34,15 +36,28 @@ PORT = int(os.environ.get("CLI_PORT", "8080"))
 TIMEOUT = max(1, int(os.environ.get("CLI_TIMEOUT_SECS", "120")))
 MAX_OUT = max(4096, int(os.environ.get("CLI_MAX_OUTPUT_BYTES", str(4 * 1024 * 1024))))
 MAX_CONCURRENT = max(1, int(os.environ.get("CLI_MAX_CONCURRENT", "4")))
-DENY = {s.strip().lower() for s in os.environ.get("CLI_DENY_SUBCOMMANDS", "").split(",") if s.strip()}
-ALLOW = {s.strip().lower() for s in os.environ.get("CLI_ALLOW_SUBCOMMANDS", "").split(",") if s.strip()}
+DENY_RULES = [
+    tuple(tok for tok in entry.strip().lower().split() if tok)
+    for entry in os.environ.get("CLI_DENY_SUBCOMMANDS", "").split(",")
+    if entry.strip()
+]
+ALLOW_RULES = [
+    tuple(tok for tok in entry.strip().lower().split() if tok)
+    for entry in os.environ.get("CLI_ALLOW_SUBCOMMANDS", "").split(",")
+    if entry.strip()
+]
+DENY_FLAGS = {
+    f.strip().lower()
+    for f in os.environ.get("CLI_DENY_FLAGS", "").split(",")
+    if f.strip()
+}
 ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
 BRIDGE_TOKEN = os.environ.get("HS_BRIDGE_TOKEN", "").strip()
 
 _exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT)
 
 
-def _leading_positionals(argv: list[str], limit: int = 2) -> list[str]:
+def _leading_positionals(argv: list[str], limit: int = 3) -> list[str]:
     """Return the first `limit` non-flag tokens (handles both `--flag sub` and `--flag val sub`)."""
     out: list[str] = []
     for tok in argv:
@@ -54,17 +69,43 @@ def _leading_positionals(argv: list[str], limit: int = 2) -> list[str]:
     return out
 
 
+def _matches_tuple_anywhere(tokens: list[str], rule: tuple[str, ...]) -> bool:
+    n = len(rule)
+    if n == 0 or len(tokens) < n:
+        return False
+    rule_list = list(rule)
+    for i in range(len(tokens) - n + 1):
+        if tokens[i : i + n] == rule_list:
+            return True
+    return False
+
+
 def _check_policy(argv: list[str]) -> str | None:
-    pos = _leading_positionals(argv, limit=2)
-    sub = pos[0] if pos else ""
-    for blocked in DENY:
-        if blocked in pos:
+    if DENY_FLAGS:
+        for tok in argv:
+            if tok == "--":
+                break
+            low = tok.lower()
+            for flag in DENY_FLAGS:
+                if low == flag or low.startswith(flag + "="):
+                    return f"flag '{flag}' is disabled over the agent bridge"
+    # Defense-in-depth deny check scans the first leading non-flag tokens.
+    deny_limit = max((len(r) for r in DENY_RULES), default=1) + 1
+    pos = _leading_positionals(argv, limit=max(2, deny_limit))
+    for blocked in DENY_RULES:
+        if _matches_tuple_anywhere(pos, blocked):
+            label = " ".join(blocked)
             return (
-                f"subcommand '{blocked}' is disabled over the agent bridge "
+                f"subcommand '{label}' is disabled over the agent bridge "
                 "(run it from the sandbox admin shell via `hermes-signal sidecar exec`)"
             )
-    if ALLOW and (not sub or sub not in ALLOW):
-        return f"subcommand '{sub or '<none>'}' is not in CLI_ALLOW_SUBCOMMANDS"
+    if ALLOW_RULES:
+        # Strict leading-prefix match directly on argv (no skipping leading flags)
+        # so flag-value pairs cannot smuggle an unapproved subcommand past ALLOW.
+        argv_low = [tok.lower() for tok in argv]
+        if not any(len(argv_low) >= len(rule) and argv_low[: len(rule)] == list(rule) for rule in ALLOW_RULES):
+            lead = " ".join(argv_low[:2]) if argv_low else "<none>"
+            return f"subcommand '{lead}' is not in CLI_ALLOW_SUBCOMMANDS"
     return None
 
 
