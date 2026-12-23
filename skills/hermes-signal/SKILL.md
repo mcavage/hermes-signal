@@ -70,7 +70,26 @@ sbx --cloud exec hermes-signal hermes-signal doctor
 - In the default `note-to-self` mode, `hs-signal` drops all non-Note-to-Self chats/contacts/groups before Hermes ever sees them, and `SIGNAL_ALLOWED_USERS` defaults to the linked number.
 - For a dedicated bot number, deploy with `--signal-mode all` and configure `hermes-signal allow +1...,+1...`.
 
-## 4. Day-2 Operations
+## 4. Connect MCP Servers (Optional)
+
+`hermes-signal` automatically wires Docker Sandboxes' `MCP_GATEWAY_URL` into `~/.hermes/config.yaml` (`mcp_servers.mcp-gateway`) and disables Nous Portal's hosted `connections` toolset (`agent.disabled_toolsets: [connections]`) so MCP traffic stays inside Docker Sandboxes' trust boundary. Ask the user if they want external MCP tools (e.g., Cloudflare, Notion, Linear) and pick the right path:
+
+1. **Predefined Docker Cloud catalog server (CLI + rotator friendly):**
+   - Pass `--static-mcp <catalog-id>` (e.g. `notion-remote`) to `scripts/setup-cloud.sh` / `scripts/setup-rotator.sh` (or `sbx --cloud mcp load <catalog-id> --sandbox hermes-signal` if the sandbox already has a gateway).
+   - *Warning:* Verify the catalog entry isn't using a deprecated `/sse` URL (as of Dec 2026, Docker's hosted `cloudflare-*` catalog entries still point to Cloudflare's retired `/sse` endpoints returning HTTP 410).
+2. **Custom remote OAuth MCP server (e.g. Cloudflare's unified `https://mcp.cloudflare.com/mcp`):**
+   - `sbx --cloud` CLI (`--static-mcp` / `mcp load`) currently **only** resolves hosted catalog IDs and rejects custom URLs.
+   - Walk the user through the **Docker Cloud Sandboxes Web Console**:
+     1. Open **MCP → Add a server → Remote MCP URL** (e.g. `https://mcp.cloudflare.com/mcp`) and complete OAuth.
+     2. Open **New → add a public kit → `mcavage/hermes-signal:latest`**, select the connected MCP server under **Tools**, attach the `hermes-data` volume if available, and click **Run**.
+   - Note: pause the CLI rotator schedule (`sbx --cloud schedule update <id> --enabled=false`) if the sandbox relies on a Console-UI-only custom MCP server so a nightly CLI recreate doesn't drop it.
+3. **Custom remote MCP with proxy-injected bearer token (100% CLI + rotator friendly, zero secrets in `hs-hermes`):**
+   - Have the user store a scoped API token in Docker Cloud Secrets bound to the exact MCP host (`sbx --cloud secret set-custom --name <name> --host mcp.cloudflare.com --header Authorization --format 'Bearer %s' --placeholder cf-proxy-managed --value-stdin`), pass `--allow-network mcp.cloudflare.com:443`, and configure `mcp_servers.<name>` in `~/.hermes/config.yaml` with `Authorization: Bearer cf-proxy-managed`.
+4. **Local sandbox:** `sbx mcp add <name> --url <url>` supports custom Streamable HTTP URLs and OAuth natively on the CLI, then launch with `sbx run --static-mcp <name> mcavage/hermes-signal:latest`.
+
+Verify after connecting: `sbx --cloud exec hermes-signal docker exec hs-hermes hermes mcp test <server-name>`.
+
+## 5. Day-2 Operations
 
 | Task | Command (replace `hermes-signal` with sandbox name) |
 |---|---|

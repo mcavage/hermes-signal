@@ -54,13 +54,17 @@ sbx --cloud exec hermes-signal hermes-signal doctor
 
 - **Local sandbox:** `sbx run --name hermes-signal mcavage/hermes-signal:latest`
 - **Web Console:** **New → Add a public kit →** `mcavage/hermes-signal:latest`
-- **Preview or customize `setup-cloud.sh`:** pass `--dry-run`, `--type micro` (billed; for accounts without an included sandbox), `--static-mcp cloudflare` (attach Docker Cloud MCP servers), `--allow-network HOST`, `--browser chromium|lightpanda|false`, `--no-rotator`, `--signal-mode all`, `--update-time 02:00`, `--update-tz America/New_York`, or `--skills-repo https://github.com/<you>/skills` after `bash -s --`.
+- **Preview or customize `setup-cloud.sh`:** pass `--dry-run`, `--type micro` (billed; for accounts without an included sandbox), `--static-mcp <catalog-id>` (attach predefined Docker Cloud MCP catalog servers, e.g. `notion-remote`), `--allow-network HOST`, `--browser chromium|lightpanda|false`, `--no-rotator`, `--signal-mode all`, `--update-time 02:00`, `--update-tz America/New_York`, or `--skills-repo https://github.com/<you>/skills` after `bash -s --`.
 
 </details>
 
 ## Extending Hermes
 
-- **Cloud / Console MCP servers (Cloudflare, Notion, Linear, etc.):** pass `--static-mcp cloudflare` (repeatable) to `setup-cloud.sh` or `sbx --cloud run`. `hermes-signal` forwards `MCP_GATEWAY_URL` into `hs-hermes` and auto-registers `mcp_servers.mcp-gateway` in `~/.hermes/config.yaml`.
+- **Docker Sandboxes MCP servers:** `hermes-signal` automatically forwards `MCP_GATEWAY_URL` into `hs-hermes`, wires `mcp_servers.mcp-gateway` in `~/.hermes/config.yaml`, and disables Nous Portal's hosted `connections` toolset by default so MCP calls stay on Docker's gateway.
+  - **Predefined cloud catalog servers** (`notion-remote`, etc.): pass `--static-mcp <catalog-id>` (repeatable) to `setup-cloud.sh` or `sbx --cloud run`.
+  - **Custom OAuth remote MCP servers** (e.g. Cloudflare's unified `https://mcp.cloudflare.com/mcp`): add the URL in **Docker Cloud Console → MCP → Add a server**, then launch `mcavage/hermes-signal:latest` from the Console UI with that server selected under **Tools** (`sbx --cloud` CLI only resolves hosted catalog IDs today).
+  - **Custom remote MCP via CLI + nightly rotator (zero secrets in `hs-hermes`):** store a scoped token with `sbx --cloud secret set-custom --host <host> --header Authorization --format 'Bearer %s' --placeholder <sentinel> --value-stdin` and pass `--allow-network <host>:443`.
+  - **Local sandbox:** `sbx mcp add <name> --url <url>` (OAuth supported natively), then `sbx run --static-mcp <name> mcavage/hermes-signal:latest`.
 - **Isolated CLI / service sidecars (`gog`, `o365`, etc.):** compose an `sbx` mixin kit that drops `/etc/hermes-signal/sidecars.d/<name>.conf` (see [`docs/sidecars.md`](docs/sidecars.md) and [`examples/sidecars/gog/`](examples/sidecars/gog/)).
 
 ## Honest boundaries
