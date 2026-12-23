@@ -43,7 +43,9 @@ fi
 
 # Auto-wire Docker Sandboxes' MCP gateway (e.g. Cloudflare or any console/CLI
 # --static-mcp server) into ~/.hermes/config.yaml when MCP_GATEWAY_URL is set,
-# and clean up any stale entry when absent.
+# clean up any stale entry when absent, and disable Nous Portal's hosted
+# `connections` toolset so MCP tool calls always go through Docker's MCP
+# gateway / sandbox sidecars rather than leaking to Nous cloud connectors.
 if [ -x /opt/hermes-agent/.venv/bin/python ]; then
   /opt/hermes-agent/.venv/bin/python -I -B - "$HERMES_HOME/config.yaml" <<'PY' 2>/dev/null || true
 import os, sys
@@ -53,6 +55,7 @@ from ruamel.yaml import YAML
 cfg_path = Path(sys.argv[1])
 mcp_url = os.environ.get("MCP_GATEWAY_URL", "").strip()
 mcp_tok = os.environ.get("MCP_SENTINEL_TOKEN_NAME", "").strip()
+allow_nous = os.environ.get("HERMES_ALLOW_NOUS_CONNECTORS", "").strip().lower() in ("1", "true", "yes", "on")
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -78,6 +81,19 @@ else:
     servers = data.get("mcp_servers")
     if isinstance(servers, dict) and "mcp-gateway" in servers:
         del servers["mcp-gateway"]
+        changed = True
+
+if not allow_nous:
+    agent = data.get("agent")
+    if not isinstance(agent, dict):
+        agent = {}
+        data["agent"] = agent
+    disabled = agent.get("disabled_toolsets")
+    if not isinstance(disabled, list):
+        disabled = []
+        agent["disabled_toolsets"] = disabled
+    if "connections" not in disabled:
+        disabled.append("connections")
         changed = True
 
 if changed:
