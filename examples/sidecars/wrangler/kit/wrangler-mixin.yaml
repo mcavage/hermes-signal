@@ -23,7 +23,7 @@ integrates: [hermes-signal]
 
 args:
   wranglerImage:
-    default: docker.io/REPLACE_ME/hermes-sidecar-wrangler:latest
+    default: docker.io/mcavage/hermes-signal-runtime:wrangler
     description: Multi-arch image built from examples/sidecars/wrangler/Dockerfile
     buildArg: WRANGLER_IMAGE
 

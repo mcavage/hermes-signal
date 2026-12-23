@@ -22,6 +22,7 @@
 #   SANDBOX_TYPE            Cloud shape (default: included; or micro/small/medium/large/xl)
 #   SANDBOX_TTL             Sandbox TTL (default: none)
 #   SANDBOX_KIT_ARGS        Optional comma- or space-separated kit args
+#   SANDBOX_MIXINS          Optional comma- or space-separated extra mixin kits (--kit)
 #   SANDBOX_ALLOW_NETWORK   Optional comma- or space-separated extra hosts
 #   DOCKER_USERNAME         Docker Hub username (needed for non-interactive login)
 #   DOCKER_PAT              Docker Personal Access Token (needed for non-interactive login)
@@ -35,6 +36,7 @@ SANDBOX_KIT="${SANDBOX_KIT:-mcavage/hermes-signal:latest}"
 SANDBOX_TYPE="${SANDBOX_TYPE:-included}"
 SANDBOX_TTL="${SANDBOX_TTL:-none}"
 SANDBOX_KIT_ARGS="${SANDBOX_KIT_ARGS:-}"
+SANDBOX_MIXINS="${SANDBOX_MIXINS:-}"
 SANDBOX_ALLOW_NETWORK="${SANDBOX_ALLOW_NETWORK:-}"
 SANDBOX_STATIC_MCP="${SANDBOX_STATIC_MCP:-}"
 FORCE_ROTATE="${FORCE_ROTATE:-0}"
@@ -227,6 +229,11 @@ build_run_args() {
     while IFS= read -r srv; do
       [ -n "$srv" ] && run_args+=(--static-mcp "$srv")
     done < <(split_list "$SANDBOX_STATIC_MCP")
+  fi
+  if [ -n "$SANDBOX_MIXINS" ]; then
+    while IFS= read -r mx; do
+      [ -n "$mx" ] && run_args+=(--kit "$mx")
+    done < <(split_list "$SANDBOX_MIXINS")
   fi
   run_args+=("$SANDBOX_KIT")
 }

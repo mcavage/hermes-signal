@@ -7,7 +7,27 @@ Runs Cloudflare's [`wrangler`](https://developers.cloudflare.com/workers/wrangle
 - **~12 MB idle RAM:** the Python bridge idles quietly until Hermes runs a `wrangler` command, then spawns Node/wrangler with a 90s timeout.
 - **Normal CLI UX for Hermes:** `CLI_SHIM=wrangler` mounts `hs-cli-shim` at `/usr/local/bin/wrangler:ro` inside `hs-hermes`, authenticated by `HS_BRIDGE_TOKEN` + `HS_ALLOWED_CLIENT_IP=172.30.0.10`.
 
-## 1. Build & push the sidecar image
+## 1. Launch with the published mixin (no build needed)
+
+CI publishes multi-arch (`amd64` + `arm64`) images daily to `mcavage/hermes-signal-runtime:wrangler` and `mcavage/hermes-signal-wrangler:latest`:
+
+```bash
+scripts/setup-cloud.sh --mixin mcavage/hermes-signal-wrangler:latest
+```
+
+Or with raw `sbx` commands:
+
+```bash
+sbx --cloud run --detach --type included --ttl none --name hermes-signal \
+  -v hermes-data:/var/lib/hermes-signal \
+  --kit mcavage/hermes-signal-wrangler:latest \
+  mcavage/hermes-signal:latest
+```
+
+*(To preserve the mixin on nightly root-VM rotations, pass `--mixin mcavage/hermes-signal-wrangler:latest` to `scripts/setup-rotator.sh` as well — `setup-cloud.sh` forwards it automatically.)*
+
+<details>
+<summary>Or build &amp; push your own copy from source</summary>
 
 From the repo root (requires `docker login dhi.io` for the DHI Node base):
 
@@ -15,28 +35,17 @@ From the repo root (requires `docker login dhi.io` for the DHI Node base):
 docker buildx build --platform linux/amd64,linux/arm64 \
   -f examples/sidecars/wrangler/Dockerfile \
   -t docker.io/<your-user>/hermes-sidecar-wrangler:latest --push .
-```
 
-## 2. Build & push the mixin kit
-
-```bash
 docker buildx build examples/sidecars/wrangler/kit \
   -f examples/sidecars/wrangler/kit/wrangler-mixin.yaml \
-  --build-arg WRANGLER_IMAGE=docker.io/<your-user>/hermes-sidecar-wrangler:latest \
+  --build-arg wranglerImage=docker.io/<your-user>/hermes-sidecar-wrangler:latest \
   --platform linux/amd64,linux/arm64 \
   -t docker.io/<your-user>/hermes-wrangler-mixin:latest --push
 ```
 
-Compose it alongside `mcavage/hermes-signal:latest` when launching:
+</details>
 
-```bash
-sbx --cloud run --detach --type included --ttl none --name hermes-signal \
-  -v hermes-data:/var/lib/hermes-signal \
-  --kit docker.io/<your-user>/hermes-wrangler-mixin:latest \
-  mcavage/hermes-signal:latest
-```
-
-## 3. Authenticate once from the admin shell
+## 2. Authenticate once from the admin shell
 
 Create a scoped **Read-only** Cloudflare API token at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) (e.g. Workers Scripts: Read, Workers Tail: Read, Workers Builds: Read, Account Settings: Read) and write it directly into the sidecar's private directory (never into `~/.hermes` or `~/workspace`):
 

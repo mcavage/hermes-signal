@@ -16,6 +16,7 @@
 #   --type SHAPE            Cloud shape (default: included)
 #   --ttl TTL               Sandbox TTL (default: none)
 #   --kit REF               Kit reference (default: mcavage/hermes-signal:latest)
+#   --mixin REF             Additional sbx mixin kit to preserve on recreate (repeatable)
 #   --kit-arg KEY=VAL       Kit arg to preserve on recreate (repeatable)
 #   --allow-network HOST    Extra host[:port] to allow on the recreated sandbox (repeatable)
 #   --static-mcp SERVER     Cloud MCP server(s) to preserve on recreate (repeatable or comma-separated)
@@ -56,6 +57,7 @@ OPTIONAL=0
 KIT_ARGS=()
 ALLOW_NETWORK=()
 STATIC_MCP=()
+MIXINS=()
 DETECTED_USER_SRC=""
 
 die() { echo "setup-rotator: $*" >&2; exit 1; }
@@ -168,6 +170,7 @@ while [ "$#" -gt 0 ]; do
     --type)          SANDBOX_TYPE="${2:?--type requires a value}"; shift 2 ;;
     --ttl)           SANDBOX_TTL="${2:?--ttl requires a value}"; shift 2 ;;
     --kit)           SANDBOX_KIT="${2:?--kit requires a value}"; shift 2 ;;
+    --mixin)         MIXINS+=("${2:?--mixin requires a kit reference}"); shift 2 ;;
     --kit-arg)       KIT_ARGS+=("${2:?--kit-arg requires KEY=VAL}"); shift 2 ;;
     --allow-network) ALLOW_NETWORK+=("${2:?--allow-network requires a host}"); shift 2 ;;
     --static-mcp)    STATIC_MCP+=("${2:?--static-mcp requires server name(s)}"); shift 2 ;;
@@ -267,6 +270,9 @@ trap 'rm -f "$envfile"' EXIT
   fi
   if [ "${#ALLOW_NETWORK[@]}" -gt 0 ]; then
     printf 'SANDBOX_ALLOW_NETWORK=%s\n' "${ALLOW_NETWORK[*]}"
+  fi
+  if [ "${#MIXINS[@]}" -gt 0 ]; then
+    printf 'SANDBOX_MIXINS=%s\n' "${MIXINS[*]}"
   fi
   if [ "${#STATIC_MCP[@]}" -gt 0 ]; then
     printf 'SANDBOX_STATIC_MCP=%s\n' "${STATIC_MCP[*]}"

@@ -9,8 +9,8 @@
 # Used by CI (.github/workflows/publish.yml); also runs locally on a built set.
 set -euo pipefail
 
-workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda]}"
-hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"
+workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda] [wrangler]}"
+hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"; wrangler="${7:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 SMOKE_ID="$$"
@@ -127,5 +127,46 @@ if [ -n "$lightpanda" ]; then
     cat /tmp/lp.log >&2 || true
     exit 1
   '
+fi
+
+if [ -n "$wrangler" ]; then
+  echo "== wrangler sidecar image: isolated read-only Wrangler on DHI Node 24"
+  WR=(docker run --rm "${RO[@]}" -u 1003:1003 --entrypoint bash "$wrangler" -c)
+  need "wrangler binary present" "${WR[@]}" 'test -x /usr/local/bin/wrangler'
+  need "wrangler runs as non-root uid 1003" "${WR[@]}" '[ "$(id -u)" = 1003 ]'
+  need "wrangler --version runs in read-only container" "${WR[@]}" 'HOME=/tmp XDG_CONFIG_HOME=/tmp WRANGLER_SEND_METRICS=false /usr/local/bin/wrangler --version'
+  need "wrangler bridge enforces auth + read-only policy" docker run --rm "${RO[@]}" -u 1003:1003 \
+    -e HS_BRIDGE_TOKEN=smoke-tok -e HS_ALLOWED_CLIENT_IP=127.0.0.1 \
+    --entrypoint bash "$wrangler" -c '
+      python3 -I /opt/cli-bridge/server.py >/tmp/br.log 2>&1 &
+      pid=$!; trap "kill $pid 2>/dev/null || true" EXIT
+      python3 -I - << "PY"
+import json, time, urllib.error, urllib.request
+for _ in range(30):
+    try:
+        if urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2).status == 200:
+            break
+    except Exception:
+        time.sleep(0.2)
+else:
+    raise SystemExit("bridge /healthz never came up")
+
+def call(argv, tok=None):
+    hdr = {"Content-Type": "application/json"}
+    if tok:
+        hdr["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request("http://127.0.0.1:8080/exec", data=json.dumps({"argv": argv}).encode(), headers=hdr, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+assert call(["whoami"]) == 401, "expected 401 without token"
+for bad in (["deploy"], ["login"], ["deployments", "delete"], ["deployments", "list", "--config", "/tmp/x"]):
+    code = call(bad, tok="smoke-tok")
+    assert code == 403, f"expected 403 for {bad}, got {code}"
+PY
+    '
 fi
 echo "smoke test passed"

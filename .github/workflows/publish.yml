@@ -37,6 +37,7 @@ on:
       - base/**
       - kit/**
       - kit-set/**
+      - examples/sidecars/**
       - scripts/smoke*.sh
       - scripts/test-unit.sh
       - .github/workflows/publish.yml
@@ -52,10 +53,11 @@ env:
   NS: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
   HERMES_REPO: NousResearch/hermes-agent
   SBX_SHELL: docker.io/sbx/shell:latest
-  # Docker Hardened Images bases for the three containers (free; dhi.io needs a Docker login).
+  # Docker Hardened Images bases for the containers (free; dhi.io needs a Docker login).
   DHI_PYTHON: dhi.io/python:3.14-debian13-dev
   DHI_DEBIAN: dhi.io/debian-base:trixie-dev
   DHI_JAVA: dhi.io/eclipse-temurin:25-jdk-dev
+  DHI_NODE: dhi.io/node:24-debian13-dev
 
 jobs:
   prepare:
@@ -70,6 +72,7 @@ jobs:
       python_digest: ${{ steps.plan.outputs.python_digest }}
       debian_digest: ${{ steps.plan.outputs.debian_digest }}
       java_digest: ${{ steps.plan.outputs.java_digest }}
+      node_digest: ${{ steps.plan.outputs.node_digest }}
       fp: ${{ steps.plan.outputs.fp }}
       date: ${{ steps.plan.outputs.date }}
       kit_version: ${{ steps.plan.outputs.kit_version }}
@@ -105,12 +108,13 @@ jobs:
           python_digest="$(docker buildx imagetools inspect "$DHI_PYTHON" --format '{{.Manifest.Digest}}')"
           debian_digest="$(docker buildx imagetools inspect "$DHI_DEBIAN" --format '{{.Manifest.Digest}}')"
           java_digest="$(docker buildx imagetools inspect "$DHI_JAVA" --format '{{.Manifest.Digest}}')"
+          node_digest="$(docker buildx imagetools inspect "$DHI_NODE" --format '{{.Manifest.Digest}}')"
           kit_version="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' kit/hermes-signal.yaml | head -n1)"
 
           # Everything that determines the published bytes or the verdict of the smoke test.
           fp="$({
-            echo "$shell_digest"; echo "$python_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$hermes"; echo "$hermes_commit"
-            git ls-files base kit kit-set scripts/smoke.sh scripts/test-unit.sh .github/workflows/publish.yml | LC_ALL=C sort | xargs sha256sum
+            echo "$shell_digest"; echo "$python_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$node_digest"; echo "$hermes"; echo "$hermes_commit"
+            git ls-files base kit kit-set examples/sidecars scripts/smoke.sh scripts/test-unit.sh .github/workflows/publish.yml | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
           # signal-cli older than ~2 months can stop working against Signal's servers.
@@ -134,6 +138,7 @@ jobs:
             echo "python_digest=$python_digest"
             echo "debian_digest=$debian_digest"
             echo "java_digest=$java_digest"
+            echo "node_digest=$node_digest"
             echo "fp=$fp"
             echo "date=$(date -u +%Y%m%d)"
             echo "kit_version=$kit_version"
@@ -155,6 +160,7 @@ jobs:
       PYTHON_DIGEST: ${{ needs.prepare.outputs.python_digest }}
       DEBIAN_DIGEST: ${{ needs.prepare.outputs.debian_digest }}
       JAVA_DIGEST: ${{ needs.prepare.outputs.java_digest }}
+      NODE_DIGEST: ${{ needs.prepare.outputs.node_digest }}
       HERMES: ${{ needs.prepare.outputs.hermes }}
       HERMES_COMMIT: ${{ needs.prepare.outputs.hermes_commit }}
       FP: ${{ needs.prepare.outputs.fp }}
@@ -198,16 +204,19 @@ jobs:
             --build-arg "JAVA_IMAGE=${DHI_JAVA%:*}@${JAVA_DIGEST}" \
             --build-arg "TOOLS_IMAGE=${DHI_PYTHON%:*}@${PYTHON_DIGEST}" \
             --load -t signal-under-test
+          docker buildx build . -f examples/sidecars/wrangler/Dockerfile --platform "$plat" "${labels[@]}" \
+            --build-arg "BASE=${DHI_NODE%:*}@${NODE_DIGEST}" \
+            --load -t wrangler-under-test
 
-      - name: Smoke test (workload + DHI hermes + signal-cli + Chromium + Lightpanda)
-        run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES" lightpanda-under-test
+      - name: Smoke test (workload + DHI hermes + signal-cli + Chromium + Lightpanda + Wrangler)
+        run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES" lightpanda-under-test wrangler-under-test
 
       - name: Push per-arch images
         run: |
           arch="${{ matrix.arch }}"
           push() { docker tag "$1" "$2"; docker push "$2"; }
           push workload-under-test "docker.io/$NS/hermes-signal-base:ci-$FP-$arch"
-          for role in hermes signal browser lightpanda; do
+          for role in hermes signal browser lightpanda wrangler; do
             push "$role-under-test" "docker.io/$NS/hermes-signal-runtime:ci-$FP-$role-$arch"
           done
 
@@ -241,7 +250,7 @@ jobs:
             "$repo:ci-$FP-amd64" "$repo:ci-$FP-arm64"
           echo "ref=$repo@$(digest_of "$repo:cand-$FP")" >> "$GITHUB_OUTPUT"
           rt="docker.io/$NS/hermes-signal-runtime"
-          for role in hermes signal browser lightpanda; do
+          for role in hermes signal browser lightpanda wrangler; do
             docker buildx imagetools create -t "$rt:$role-cand-$FP" \
               "$rt:ci-$FP-$role-amd64" "$rt:ci-$FP-$role-arm64"
             echo "${role}_ref=$rt@$(digest_of "$rt:$role-cand-$FP")" >> "$GITHUB_OUTPUT"
@@ -267,6 +276,25 @@ jobs:
 
       - name: Validate candidate workload kit
         run: kit-tck validate "${{ steps.kit.outputs.ref }}"
+
+      - name: Build and push candidate wrangler mixin kit
+        id: wrangler_mixin
+        run: |
+          set -euo pipefail
+          repo="docker.io/$NS/hermes-signal-wrangler"
+          ver="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' examples/sidecars/wrangler/kit/wrangler-mixin.yaml | head -n1)"
+          docker buildx build examples/sidecars/wrangler/kit -f examples/sidecars/wrangler/kit/wrangler-mixin.yaml \
+            --build-arg "wranglerImage=docker.io/$NS/hermes-signal-runtime:wrangler" \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=min \
+            -t "$repo:cand-$FP" \
+            --push
+          digest="$(docker buildx imagetools inspect "$repo:cand-$FP" --format '{{.Manifest.Digest}}')"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Validate candidate wrangler mixin kit
+        run: kit-tck validate "${{ steps.wrangler_mixin.outputs.ref }}"
 
       - name: Build and push candidate kit set (pinned to immutable workload digest)
         id: set
@@ -302,9 +330,14 @@ jobs:
             "${{ steps.base.outputs.browser_ref }}"
           docker buildx imagetools create -t "$rt:lightpanda" -t "$rt:lightpanda-$DATE" -t "$rt:lightpanda-fp-$FP" \
             "${{ steps.base.outputs.lightpanda_ref }}"
+          docker buildx imagetools create -t "$rt:wrangler" -t "$rt:wrangler-$DATE" -t "$rt:wrangler-fp-$FP" \
+            "${{ steps.base.outputs.wrangler_ref }}"
           wrepo="docker.io/$NS/hermes-signal-workload"
           docker buildx imagetools create -t "$wrepo:latest" -t "$wrepo:$DATE" -t "$wrepo:fp-$FP" -t "$wrepo:$KIT_VERSION" \
             "${{ steps.kit.outputs.ref }}"
+          wmrepo="docker.io/$NS/hermes-signal-wrangler"
+          docker buildx imagetools create -t "$wmrepo:latest" -t "$wmrepo:$DATE" -t "$wmrepo:fp-$FP" -t "$wmrepo:${{ steps.wrangler_mixin.outputs.version }}" \
+            "${{ steps.wrangler_mixin.outputs.ref }}"
           srepo="docker.io/$NS/hermes-signal"
           docker buildx imagetools create -t "$srepo:latest" -t "$srepo:$DATE" -t "$srepo:fp-$FP" -t "$srepo:${{ steps.set.outputs.version }}" \
             "${{ steps.set.outputs.ref }}"
@@ -316,8 +349,9 @@ jobs:
             echo
             echo "- Hermes release packaged on DHI Python 3.14: \`$HERMES\`"
             echo "- Workload image (thin sbx/shell): \`${{ steps.base.outputs.ref }}\`"
-            echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`, lightpanda \`${{ steps.base.outputs.lightpanda_ref }}\`"
+            echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`, lightpanda \`${{ steps.base.outputs.lightpanda_ref }}\`, wrangler \`${{ steps.base.outputs.wrangler_ref }}\`"
             echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"
+            echo "- Wrangler mixin kit: \`${{ steps.wrangler_mixin.outputs.ref }}\` (compose with \`--kit $NS/hermes-signal-wrangler:latest\`)"
             echo "- Kit to run: \`${{ steps.set.outputs.ref }}\` (tags: latest, $DATE, ${{ steps.set.outputs.version }}, fp-$FP)"
             echo
             echo "Run it: \`sbx run $NS/hermes-signal:latest\`"
