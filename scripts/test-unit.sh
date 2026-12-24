@@ -435,4 +435,18 @@ EOF
 ' _ "$tmp" "$ROOT"
 pass "real create_hermes + MCP gateway + kits-agent-context + sidecars passed"
 
+echo "== 6. Cloud setup & rotator mixin unwrapping + dynamic registry allowlist =="
+sc_dry="$(scripts/setup-cloud.sh --dry-run --mixin ghcr.io/acme/my-mixin:latest --mixin quay.io/acme/other:v1)"
+grep -q -- '--kit docker.io/docker/inference:' <<<"$sc_dry" || fail "setup-cloud mixin unwrap missing docker/inference"
+grep -q -- '--kit ghcr.io/acme/my-mixin:latest' <<<"$sc_dry" || fail "setup-cloud missing ghcr mixin"
+grep -q 'mcavage/hermes-signal-workload:latest' <<<"$sc_dry" || fail "setup-cloud did not unwrap to workload kit"
+grep -q 'ghcr.io:443' <<<"$sc_dry" || fail "rotator missing ghcr.io:443"
+grep -q 'pkg-containers.githubusercontent.com:443' <<<"$sc_dry" || fail "rotator missing ghcr CDN"
+grep -q 'quay.io:443' <<<"$sc_dry" || fail "rotator missing quay.io:443"
+grep -q 'cdn.quay.io:443' <<<"$sc_dry" || fail "rotator missing quay CDN"
+grep -q 'production.cloudflare.docker.com:443' <<<"$sc_dry" || fail "rotator missing Docker Hub cloudflare CDN"
+grep -q 'production.cloudfront.docker.com:443' <<<"$sc_dry" || fail "rotator missing Docker Hub cloudfront CDN"
+grep -q '\*\.amazonaws\.com:443' <<<"$sc_dry" || fail "rotator missing template upload S3 wildcard for mixins"
+pass "cloud setup & rotator mixin unwrapping + dynamic registry allowlist passed"
+
 echo "All unit & security contract tests passed!"

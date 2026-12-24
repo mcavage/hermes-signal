@@ -281,6 +281,48 @@ trap 'rm -f "$envfile"' EXIT
 
 SCRIPT_URL="https://raw.githubusercontent.com/mcavage/hermes-signal/${SCRIPT_REF}/scripts/rotate-cloud-sandbox.sh"
 
+# Derive required registry + CDN redirect hosts for any OCI kit/mixin ref so
+# adding a mixin from ghcr.io, quay.io, gcr.io, *.pkg.dev, ECR, or a custom
+# registry never breaks the rotator's egress allowlist.
+registry_hosts_for_ref() {
+  local ref="${1#oci://}" first reg
+  ref="${ref%%@*}"
+  first="${ref%%/*}"
+  if [[ "$ref" != */* ]]; then
+    reg="docker.io"
+  elif [[ "$first" == *.* ]] || [[ "$first" == *:* ]] || [ "$first" = "localhost" ]; then
+    reg="$first"
+  else
+    reg="docker.io"
+  fi
+  case "$reg" in
+    docker.io|index.docker.io|registry-1.docker.io|registry.hub.docker.com)
+      printf '%s\n' "*.docker.io:443" registry.hub.docker.com:443 \
+        production.cloudflare.docker.com:443 production.cloudfront.docker.com:443 \
+        "*.r2.cloudflarestorage.com:443"
+      ;;
+    ghcr.io)
+      printf '%s\n' ghcr.io:443 pkg-containers.githubusercontent.com:443
+      ;;
+    quay.io)
+      printf '%s\n' quay.io:443 cdn.quay.io:443 cdn01.quay.io:443 cdn02.quay.io:443
+      ;;
+    gcr.io|*.gcr.io|*.pkg.dev)
+      printf '%s\n' "${reg}:443" storage.googleapis.com:443
+      ;;
+    public.ecr.aws|*.ecr.*.amazonaws.com)
+      printf '%s\n' "${reg}:443" "*.amazonaws.com:443"
+      ;;
+    *)
+      if [[ "$reg" == *:* ]]; then
+        printf '%s\n' "$reg"
+      else
+        printf '%s\n' "${reg}:443"
+      fi
+      ;;
+  esac
+}
+
 ALLOWED_HOSTS=(
   raw.githubusercontent.com:443
   github.com:443
@@ -295,6 +337,29 @@ ALLOWED_HOSTS=(
   production.cloudfront.docker.com:443
   "*.r2.cloudflarestorage.com:443"
 )
+
+add_allowed_host() {
+  local h="$1" existing
+  [ -n "$h" ] || return 0
+  for existing in "${ALLOWED_HOSTS[@]}"; do
+    [ "$existing" = "$h" ] && return 0
+  done
+  ALLOWED_HOSTS+=("$h")
+}
+
+while IFS= read -r h; do
+  add_allowed_host "$h"
+done < <(registry_hosts_for_ref "$SANDBOX_KIT")
+
+if [ "${#MIXINS[@]}" -gt 0 ]; then
+  # Composed mixins trigger client-side template blob upload to cloud storage.
+  add_allowed_host "*.amazonaws.com:443"
+  for mx in "${MIXINS[@]}"; do
+    while IFS= read -r h; do
+      add_allowed_host "$h"
+    done < <(registry_hosts_for_ref "$mx")
+  done
+fi
 
 common_args=(
   --name "$SCHEDULE_NAME"

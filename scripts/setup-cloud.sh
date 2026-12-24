@@ -290,6 +290,23 @@ if [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ]; then
   fi
 fi
 
+# Auto-unwrap the default kit-set (`mcavage/hermes-signal:latest`) when
+# composing --mixin kits so `sbx --cloud run` satisfies Docker Cloud's
+# uploaded-kit validation (kind: workload + docker/inference + user mixins).
+DEFAULT_WORKLOAD_KIT="mcavage/hermes-signal-workload:latest"
+DEFAULT_INFERENCE_MIXIN="docker.io/docker/inference:0.1.8"
+EFFECTIVE_KIT="$SANDBOX_KIT"
+EFFECTIVE_MIXINS=()
+if [ "${#MIXINS[@]}" -gt 0 ]; then
+  case "$SANDBOX_KIT" in
+    mcavage/hermes-signal|mcavage/hermes-signal:latest|docker.io/mcavage/hermes-signal|docker.io/mcavage/hermes-signal:latest)
+      EFFECTIVE_KIT="$DEFAULT_WORKLOAD_KIT"
+      EFFECTIVE_MIXINS+=("$DEFAULT_INFERENCE_MIXIN")
+      ;;
+  esac
+  EFFECTIVE_MIXINS+=("${MIXINS[@]}")
+fi
+
 run_args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
 [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && run_args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
 if [ "${#KIT_ARGS[@]}" -gt 0 ]; then
@@ -307,12 +324,12 @@ if [ "${#STATIC_MCP[@]}" -gt 0 ]; then
     run_args+=(--static-mcp "$srv")
   done
 fi
-if [ "${#MIXINS[@]}" -gt 0 ]; then
-  for mx in "${MIXINS[@]}"; do
+if [ "${#EFFECTIVE_MIXINS[@]}" -gt 0 ]; then
+  for mx in "${EFFECTIVE_MIXINS[@]}"; do
     run_args+=(--kit "$mx")
   done
 fi
-run_args+=("$SANDBOX_KIT")
+run_args+=("$EFFECTIVE_KIT")
 
 if [ "$DRY_RUN" = 1 ]; then
   printf '  sbx'
