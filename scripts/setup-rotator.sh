@@ -291,6 +291,9 @@ ALLOWED_HOSTS=(
   "*.sandboxes.docker.com:443"
   "*.docker.io:443"
   registry.hub.docker.com:443
+  production.cloudflare.docker.com:443
+  production.cloudfront.docker.com:443
+  "*.r2.cloudflarestorage.com:443"
 )
 
 common_args=(
@@ -298,6 +301,7 @@ common_args=(
   --description "Rotate $SANDBOX_NAME when its root sbx/shell DHI image updates"
   --cron "$CRON_EXPR"
   --timezone "$TIMEZONE"
+  --enabled=true
   --type micro
   --env-file "$envfile"
 )

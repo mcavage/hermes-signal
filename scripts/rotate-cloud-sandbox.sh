@@ -94,6 +94,54 @@ remote_digest() {
     | awk 'tolower($1) == "docker-content-digest:" { gsub("\r", "", $2); print $2; exit }'
 }
 
+# Verify we can actually fetch a kit blob through the egress proxy (following
+# registry 307 redirects to Docker Hub's CDN) BEFORE stopping or removing the
+# live sandbox. Prevents a blocked CDN host from leaving the sandbox deleted.
+preflight_kit_pull() {
+  local repo="$1" tag="$2" r tok man sub blob_d
+  r="${repo#docker.io/}"
+  [[ "$r" == */* ]] || r="library/$r"
+  tok="$(curl -fsSL --max-time 15 \
+    "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${r}:pull" \
+    | python3 -I -B -c 'import json, sys; print(json.load(sys.stdin).get("token", ""))')"
+  [ -n "$tok" ] || return 1
+  man="$(curl -fsSL --max-time 15 \
+    -H "Authorization: Bearer $tok" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://registry-1.docker.io/v2/${r}/manifests/${tag}")" || return 1
+  sub="$(printf '%s' "$man" | python3 -I -B -c '
+import json, sys
+d = json.load(sys.stdin)
+ms = d.get("manifests") or []
+for m in ms:
+    dig = m.get("digest") or ""
+    if dig.startswith("sha256:"):
+        print(dig); break
+')"
+  if [ -n "$sub" ]; then
+    man="$(curl -fsSL --max-time 15 \
+      -H "Authorization: Bearer $tok" \
+      -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+      "https://registry-1.docker.io/v2/${r}/manifests/${sub}")" || return 1
+  fi
+  blob_d="$(printf '%s' "$man" | python3 -I -B -c '
+import json, sys
+d = json.load(sys.stdin)
+c = (d.get("config") or {}).get("digest") or ""
+if c.startswith("sha256:"):
+    print(c)
+else:
+    for l in d.get("layers") or []:
+        dig = l.get("digest") or ""
+        if dig.startswith("sha256:"):
+            print(dig); break
+')"
+  [ -n "$blob_d" ] || return 1
+  curl -fsSL --max-time 30 -o /dev/null \
+    -H "Authorization: Bearer $tok" \
+    "https://registry-1.docker.io/v2/${r}/blobs/${blob_d}"
+}
+
 # Emit comma- or whitespace-delimited items one per line without globbing or eval.
 split_list() {
   local raw="${1//,/ }" item
@@ -160,6 +208,12 @@ if [ "$FORCE_ROTATE" != "1" ]; then
 else
   log "FORCE_ROTATE=1 set; rotating $SANDBOX_NAME unconditionally"
 fi
+
+# 0. Preflight: verify this runner's egress proxy can pull kit blobs (including
+#    Docker Hub CDN redirects) BEFORE stopping or deleting the running sandbox.
+log "preflighting kit blob fetch for ${kit_repo}:${kit_tag} ..."
+preflight_kit_pull "$kit_repo" "$kit_tag" \
+  || die "cannot fetch kit blobs for ${kit_repo}:${kit_tag} through egress proxy; aborting BEFORE stop/rm (check ALLOWED_HOSTS for production.cloudflare.docker.com / production.cloudfront.docker.com)"
 
 # 1. Flush compact Hermes state + workspace onto /var/lib/hermes-signal before stopping.
 #    When running from a host/CI where WebSocket `sbx --cloud exec` works, require
