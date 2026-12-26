@@ -61,7 +61,7 @@ DEFAULT_INFERENCE_MIXIN="docker.io/docker/inference:0.1.8"
 
 # Pinned sbx release + verified SHA-256 checksums (auto-bumped by scripts/bump-deps.py).
 SBX_VERSION="${SBX_VERSION:-v0.57.0}"
-SBX_AMD64_SHA256="6879c3f14a8e41ec403bb8d5c2f4f85a0808867fd43d50539074fb923d97c4bc"
+SBX_AMD64_SHA256="115ff8ba8d12d5fab74e82191ca21219acb34f203674c11f6eef71ed745c6089"
 SBX_ARM64_SHA256="1de54a3b0beb65ab00305b995ac11255e50f9b761a23ee542f18e97319575e1c"
 
 log() { printf '%s rotate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
