@@ -11,9 +11,9 @@
 #      volume (if mounted) and runs `hermes-containers upgrade` to pull and
 #      recreate the containers with all user state intact.
 #   2. Checks whether the root workload image (WORKLOAD_IMAGE / sbx/shell DHI
-#      base) has moved forward. If so, records the pending update for
-#      `hermes-signal status`/`doctor` and messages the operator on Signal once
-#      per new root digest so they can recreate the sandbox cleanly.
+#      base) has moved forward. If so, saves state and records the pending
+#      update for `hermes-signal status`/`doctor` (and optionally messages the
+#      operator on Signal if HERMES_KIT_NOTIFY_ROOT_UPDATE=true).
 #
 #   hermes-autoupdate [daemon]   run the daily 01:00 PT scheduler (single instance)
 #   hermes-autoupdate --now      run one check -> upgrade -> root-check cycle right now
@@ -195,6 +195,13 @@ check_root_workload_update() {
   fi
 
   safe_auto_save || true
+  case "${HERMES_KIT_NOTIFY_ROOT_UPDATE:-false}" in
+    true|1|yes|on) ;;
+    *)
+      printf '%s\n' "$new_d" | as_root tee "$HS_ROOT_NOTIFIED_FILE" >/dev/null 2>&1 || true
+      return 0 ;;
+  esac
+
   msg="[hermes-signal] A newer root sandbox image (sbx/shell DHI base) is available (${cur_d:7:12} -> ${new_d:7:12}).
 Your container images (Hermes, Signal, Browser) auto-update in place, but updating the root VM requires recreating the sandbox:
   sbx --cloud stop <name> && sbx --cloud rm <name> && sbx --cloud run ...
