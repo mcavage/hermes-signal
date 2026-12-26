@@ -30,13 +30,16 @@ need() {
   if "$@"; then printf 'ok    %s\n' "$msg"; else printf 'FAIL  %s\n' "$msg" >&2; exit 1; fi
 }
 RO=(--read-only --tmpfs /tmp:rw,exec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges)
+# Match production low_mem create_signal() limits (384m RAM, 128m /tmp) so an
+# unstripped libsignal_jni.so overflowing /tmp fails CI before publish.
+RO_SIG=(--read-only --memory 384m --tmpfs /tmp:rw,exec,nosuid,size=128m --cap-drop ALL --security-opt no-new-privileges)
 
 echo "== signal image ($(docker run --rm --entrypoint java "$signal" -version 2>&1 | sed -n '1p'))"
-out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint timeout "$signal" 45 /opt/hermes-signal/bin/signal-cli-run link -n ci-smoke 2>&1 || true)"
-need "signal-cli link printed a device-link URI (libsignal loads, Signal is reachable)" grep -q '^sgnl://linkdevice' <<<"$out"
-out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint timeout "$signal" 8 /opt/hermes-signal/bin/signal-container-entry 2>&1 || true)"
+out="$(docker run --rm "${RO_SIG[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint timeout "$signal" 45 /opt/hermes-signal/bin/signal-cli-run link -n ci-smoke 2>&1 || true)"
+need "signal-cli link printed a device-link URI (libsignal loads in 128m /tmp, Signal is reachable)" grep -q '^sgnl://linkdevice' <<<"$out"
+out="$(docker run --rm "${RO_SIG[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint timeout "$signal" 8 /opt/hermes-signal/bin/signal-container-entry 2>&1 || true)"
 need "signal entrypoint parks until an account is linked" grep -q 'no account linked yet' <<<"$out"
-out="$(docker run --rm "${RO[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint bash "$signal" -c 'mkdir -p /data/signal-cli/data; echo "{\"accounts\":[{\"path\":\"x\",\"number\":\"+15551234567\"}]}" > /data/signal-cli/data/accounts.json; signal-container-account')"
+out="$(docker run --rm "${RO_SIG[@]}" --tmpfs /data/signal-cli:rw,uid=1001,gid=1001,mode=0700 --entrypoint bash "$signal" -c 'mkdir -p /data/signal-cli/data; echo "{\"accounts\":[{\"path\":\"x\",\"number\":\"+15551234567\"}]}" > /data/signal-cli/data/accounts.json; signal-container-account')"
 need "signal account lookup parses accounts.json" test "$out" = "+15551234567"
 need "signal-proxy enforces note-to-self and blocks local-file attachments" docker run --rm --entrypoint python3 "$signal" -I -c '
 import importlib.machinery, importlib.util

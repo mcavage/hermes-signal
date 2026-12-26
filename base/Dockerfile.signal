@@ -19,7 +19,7 @@ ARG SIGNAL_CLI_SHA256=8653c5eb2b6ca7ba7561a198142b5534b7aa082460e4080afa2968948d
 ARG LIBSIGNAL_VERSION=0.108.8
 ARG LIBSIGNAL_ARM64_SHA256=946104a274615f457a7d8e4455229b968213b513ead237204117dc31169ad312
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gzip tar && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends binutils curl ca-certificates gzip tar && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     mkdir -p /work && cd /work; \
     curl -fsSL -o signal-cli.tgz \
@@ -38,7 +38,14 @@ RUN set -eux; \
       keep=libsignal_jni_aarch64.so; \
     else \
       keep=libsignal_jni_amd64.so; \
+      # Upstream bundles an unstripped ~204 MB amd64 JNI library that overflows
+      # hs-signal's 128 MB /tmp tmpfs on extraction. Strip debug symbols (~20 MB).
+      python3 -I -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); open(sys.argv[2],"wb").write(z.read(sys.argv[2]))' "$jar" "$keep"; \
     fi; \
+    strip --strip-unneeded "$keep" || true; \
+    sz="$(wc -c < "$keep")"; \
+    echo "stripped ${keep}: $((sz / 1048576)) MB"; \
+    [ "$sz" -lt $((64 * 1048576)) ] || { echo "$keep is too large ($sz bytes) for 128m /tmp tmpfs" >&2; exit 1; }; \
     python3 -I - "$jar" "$keep" <<'PY'
 import os, sys, zipfile
 jar, keep = sys.argv[1], sys.argv[2]
@@ -46,11 +53,10 @@ tmp = jar + ".tmp"
 with zipfile.ZipFile(jar) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
     for item in src.infolist():
         name = item.filename
-        if name.endswith((".so", ".dylib", ".dll")) and name != keep:
+        if name.endswith((".so", ".dylib", ".dll")):
             continue
         dst.writestr(item, src.read(name))
-    if keep not in src.namelist():
-        dst.write(keep, keep)   # arm64: add the downloaded library
+    dst.write(keep, keep)
 os.replace(tmp, jar)
 PY
 
