@@ -66,6 +66,13 @@ SBX_ARM64_SHA256="1de54a3b0beb65ab00305b995ac11255e50f9b761a23ee542f18e97319575e
 
 log() { printf '%s rotate: %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { echo "rotate: ERROR: $*" >&2; exit 1; }
+# Distinct exit codes make headless `sbx --cloud schedule runs` failures
+# immediately diagnosable (schedule runs report exit_code without stdout/stderr):
+#   10 = sbx CLI download/verify   11 = sbx login          12 = volume safety guard
+#   13 = sbx inspect               14 = OCI digest check   15 = OCI blob preflight
+#   16 = hermes-signal save        17 = sbx stop/wait      18 = sbx rm
+#   19 = sbx run (all 4 tiers)     20 = post-run verify    21 = rescued (degraded/rollback)
+die_code() { local rc="$1"; shift; echo "rotate: ERROR [rc=$rc]: $*" >&2; exit "$rc"; }
 
 ensure_sbx() {
   if command -v sbx >/dev/null 2>&1; then
@@ -75,19 +82,19 @@ ensure_sbx() {
   case "$(uname -m)" in
     x86_64|amd64)  arch=amd64; expected="$SBX_AMD64_SHA256" ;;
     aarch64|arm64) arch=arm64; expected="$SBX_ARM64_SHA256" ;;
-    *) die "unsupported architecture: $(uname -m)" ;;
+    *) die_code 10 "unsupported architecture: $(uname -m)" ;;
   esac
   tmp="$(mktemp -d /tmp/sbx-install.XXXXXX)"
   tarball="DockerSandboxes-linux-${arch}.tar.gz"
   url="https://github.com/docker/sbx-releases/releases/download/${SBX_VERSION}/${tarball}"
   log "downloading sbx CLI ${SBX_VERSION} (${arch}) from $url"
-  curl -fsSL --retry 3 -o "$tmp/$tarball" "$url"
+  curl -fsSL --retry 3 -o "$tmp/$tarball" "$url" || { rm -rf "$tmp"; die_code 10 "failed downloading $url"; }
   actual="$(sha256sum "$tmp/$tarball" | awk '{print $1}')"
-  [ "$actual" = "$expected" ] || { rm -rf "$tmp"; die "sbx tarball checksum mismatch (expected $expected, got $actual)"; }
+  [ "$actual" = "$expected" ] || { rm -rf "$tmp"; die_code 10 "sbx tarball checksum mismatch (expected $expected, got $actual)"; }
   log "verified sbx CLI SHA-256 ($expected)"
-  tar -xzf "$tmp/$tarball" -C "$tmp"
+  tar -xzf "$tmp/$tarball" -C "$tmp" || { rm -rf "$tmp"; die_code 10 "failed extracting $tarball"; }
   bin="$(find "$tmp" -type f -name sbx -perm -u+x | head -n 1)"
-  [ -n "$bin" ] || { rm -rf "$tmp"; die "sbx binary not found in release archive"; }
+  [ -n "$bin" ] || { rm -rf "$tmp"; die_code 10 "sbx binary not found in release archive"; }
   mkdir -p /tmp/sbx-bin
   cp "$bin" /tmp/sbx-bin/sbx
   chmod 0755 /tmp/sbx-bin/sbx
@@ -301,12 +308,12 @@ ensure_sbx
 
 if [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PAT:-}" ]; then
   printf '%s\n' "$DOCKER_PAT" | sbx login --username "$DOCKER_USERNAME" --password-stdin >/dev/null \
-    || die "sbx login failed for ${DOCKER_USERNAME}"
+    || die_code 11 "sbx login failed for ${DOCKER_USERNAME}"
 fi
 
 if [ "$SANDBOX_VOLUME" = "none" ] || [ -z "$SANDBOX_VOLUME" ]; then
   if [ "$ALLOW_EPHEMERAL_ROTATE" != "1" ]; then
-    die "refusing to rotate '$SANDBOX_NAME' without a persistent volume (SANDBOX_VOLUME=none would wipe state; set ALLOW_EPHEMERAL_ROTATE=1 to override)"
+    die_code 12 "refusing to rotate '$SANDBOX_NAME' without a persistent volume (SANDBOX_VOLUME=none would wipe state; set ALLOW_EPHEMERAL_ROTATE=1 to override)"
   fi
 fi
 
@@ -344,7 +351,7 @@ if ! inspect_json="$(sbx --cloud inspect "$SANDBOX_NAME" --json </dev/null 2>"$i
     log "sandbox '$SANDBOX_NAME' does not exist in cloud account; nothing to rotate."
     exit 0
   fi
-  die "sbx --cloud inspect '$SANDBOX_NAME' failed: $inspect_err"
+  die_code 13 "sbx --cloud inspect '$SANDBOX_NAME' failed: $inspect_err"
 fi
 rm -f "$inspect_err_f"
 
@@ -360,9 +367,9 @@ cur_d=""
 #    EFFECTIVE_KIT or any EFFECTIVE_MIXIN was built after sandbox created_at.
 if [ "$FORCE_ROTATE" != "1" ]; then
   if [ -n "$cur_d" ] && [ "${#EFFECTIVE_MIXINS[@]}" -eq 0 ]; then
-    meta="$(oci_inspect digest "$EFFECTIVE_KIT")" || die "could not query latest digest for $EFFECTIVE_KIT"
+    meta="$(oci_inspect digest "$EFFECTIVE_KIT")" || die_code 14 "could not query latest digest for $EFFECTIVE_KIT"
     new_d="$(printf '%s' "$meta" | python3 -I -B -c 'import json, sys; print(json.load(sys.stdin).get("digest") or "")')"
-    [ -n "$new_d" ] || die "empty digest returned for $EFFECTIVE_KIT"
+    [ -n "$new_d" ] || die_code 14 "empty digest returned for $EFFECTIVE_KIT"
     if [ "$new_d" = "$cur_d" ]; then
       log "$SANDBOX_NAME is already on the latest kit image (${cur_d:0:19}); nothing to rotate."
       exit 0
@@ -371,7 +378,7 @@ if [ "$FORCE_ROTATE" != "1" ]; then
   elif [ -n "$cur_created" ]; then
     need_rotate=0
     for ref in "$EFFECTIVE_KIT" "${EFFECTIVE_MIXINS[@]}"; do
-      meta="$(oci_inspect digest "$ref")" || die "could not inspect OCI metadata for $ref"
+      meta="$(oci_inspect digest "$ref")" || die_code 14 "could not inspect OCI metadata for $ref"
       ref_created="$(printf '%s' "$meta" | python3 -I -B -c 'import json, sys; print(json.load(sys.stdin).get("created") or "")')"
       if [ -n "$ref_created" ] && [ "$(iso_is_newer "$ref_created" "$cur_created")" = "1" ]; then
         log "kit/mixin '$ref' updated ($ref_created > sandbox $cur_created)"
@@ -384,7 +391,7 @@ if [ "$FORCE_ROTATE" != "1" ]; then
       exit 0
     fi
   else
-    die "could not determine running image digest or created_at from inspect JSON"
+    die_code 14 "could not determine running image digest or created_at from inspect JSON"
   fi
 else
   log "FORCE_ROTATE=1 set; rotating $SANDBOX_NAME unconditionally"
@@ -396,7 +403,7 @@ fi
 for ref in "$EFFECTIVE_KIT" "${EFFECTIVE_MIXINS[@]}"; do
   log "preflighting OCI manifest + blob fetch for $ref ..."
   oci_inspect preflight "$ref" >/dev/null \
-    || die "cannot fetch OCI blobs for '$ref' through egress proxy; aborting BEFORE stop/rm (re-run setup-rotator.sh so ALLOWED_HOSTS includes this registry's CDN)"
+    || die_code 15 "cannot fetch OCI blobs for '$ref' through egress proxy; aborting BEFORE stop/rm (re-run setup-rotator.sh so ALLOWED_HOSTS includes this registry's CDN)"
 done
 
 # 1. Flush compact Hermes state + workspace onto /var/lib/hermes-signal before stopping.
@@ -411,10 +418,10 @@ if [ "$SANDBOX_VOLUME" != "none" ] && [ -n "$SANDBOX_VOLUME" ]; then
   if ! sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save --strict </dev/null 2>"$save_err_f"; then
     save_err="$(cat "$save_err_f" 2>/dev/null || true)"
     rm -f "$save_err_f"
-    if printf '%s' "$save_err" | grep -qiE 'Bad Gateway|API unreachable'; then
+    if printf '%s' "$save_err" | grep -qiE 'Bad Gateway|API unreachable|Forbidden|403|websocket|dial|proxy'; then
       log "note: sandbox-to-sandbox WebSocket exec unavailable through cloud proxy; relying on hermes-autoupdate 30m + SIGTERM sync save on stop"
     else
-      die "hermes-signal save --strict failed inside '$SANDBOX_NAME' ($save_err); aborting rotation before stop/rm to protect state"
+      die_code 16 "hermes-signal save --strict failed inside '$SANDBOX_NAME' ($save_err); aborting rotation before stop/rm to protect state"
     fi
   else
     rm -f "$save_err_f"
@@ -423,10 +430,10 @@ else
   if ! sbx --cloud exec "$SANDBOX_NAME" /opt/hermes-signal/bin/hermes-signal save </dev/null 2>"$save_err_f"; then
     save_err="$(cat "$save_err_f" 2>/dev/null || true)"
     rm -f "$save_err_f"
-    if printf '%s' "$save_err" | grep -qiE 'Bad Gateway|API unreachable'; then
+    if printf '%s' "$save_err" | grep -qiE 'Bad Gateway|API unreachable|Forbidden|403|websocket|dial|proxy'; then
       log "note: ephemeral rotation and sandbox-to-sandbox WebSocket exec unavailable; proceeding"
     else
-      die "hermes-signal save failed inside '$SANDBOX_NAME': $save_err"
+      die_code 16 "hermes-signal save failed inside '$SANDBOX_NAME': $save_err"
     fi
   else
     rm -f "$save_err_f"
@@ -435,7 +442,7 @@ fi
 
 # 2. Stop cleanly and wait until stopped so the cloud volume snapshots cleanly.
 log "stopping $SANDBOX_NAME ..."
-sbx --cloud stop "$SANDBOX_NAME" </dev/null
+sbx --cloud stop "$SANDBOX_NAME" </dev/null || die_code 17 "sbx --cloud stop '$SANDBOX_NAME' failed"
 stopped=0
 status=""
 for _ in $(seq 1 60); do
@@ -447,11 +454,11 @@ for _ in $(seq 1 60); do
   fi
   sleep 3
 done
-[ "$stopped" = 1 ] || die "$SANDBOX_NAME did not reach stopped state within 3 minutes (last status: ${status:-unknown}); aborting before rm to protect volume snapshot"
+[ "$stopped" = 1 ] || die_code 17 "$SANDBOX_NAME did not reach stopped state within 3 minutes (last status: ${status:-unknown}); aborting before rm to protect volume snapshot"
 
 # 3. Remove the old sandbox.
 log "removing stopped sandbox $SANDBOX_NAME ..."
-sbx --cloud rm --force "$SANDBOX_NAME" </dev/null
+sbx --cloud rm --force "$SANDBOX_NAME" </dev/null || die_code 18 "sbx --cloud rm '$SANDBOX_NAME' failed"
 
 # 4. Recreate with 4-tier resilience + rollback so the sandbox is NEVER left dead.
 build_run_args() {
@@ -554,7 +561,7 @@ if [ "$created" != "1" ] && build_run_args rollback; then
   fi
 fi
 
-[ "$created" = "1" ] || die "could not recreate or roll back sandbox '$SANDBOX_NAME': $run_err"
+[ "$created" = "1" ] || die_code 19 "could not recreate or roll back sandbox '$SANDBOX_NAME': $run_err"
 
 # 5. Verify the recreated sandbox is running via plain-HTTPS `sbx --cloud inspect --json`.
 new_state=""
@@ -568,14 +575,14 @@ for _ in $(seq 1 20); do
   fi
   sleep 3
 done
-[ "$new_state" = "running" ] || die "recreated sandbox '$SANDBOX_NAME' is not running (state: ${new_state:-unknown})"
-[ -n "$new_ref" ] || die "could not verify image/template on recreated sandbox '$SANDBOX_NAME'"
+[ "$new_state" = "running" ] || die_code 20 "recreated sandbox '$SANDBOX_NAME' is not running (state: ${new_state:-unknown})"
+[ -n "$new_ref" ] || die_code 20 "could not verify image/template on recreated sandbox '$SANDBOX_NAME'"
 
 if [ -n "$degraded_reason" ]; then
   log "WARNING: $SANDBOX_NAME is UP ($new_ref) in degraded mode: $degraded_reason"
-  exit 1
+  exit 21
 fi
 if [ "$FORCE_ROTATE" != "1" ] && [ -n "${cur_d:-}" ] && [ "${#EFFECTIVE_MIXINS[@]}" -eq 0 ] && [[ "$new_ref" == *"$cur_d" ]]; then
-  die "recreated sandbox '$SANDBOX_NAME' still reports old kit digest ($new_ref)"
+  die_code 20 "recreated sandbox '$SANDBOX_NAME' still reports old kit digest ($new_ref)"
 fi
 log "rotation complete: $SANDBOX_NAME is up ($new_ref)"
