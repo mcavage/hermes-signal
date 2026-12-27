@@ -89,6 +89,8 @@ need "telemetry question answered (off)" docker exec "$SMOKE_CTR" grep -q '^tele
 need "hermes pm runtime resolves (pm status)" docker exec "$SMOKE_CTR" hermes pm status
 need "hermes_bootstrap keeps mcp SDK & baseline [all] selection" docker exec "$SMOKE_CTR" \
   /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"])'
+need "hermes links patched SQLite >= 3.51.3 (WAL-safe)" docker exec "$SMOKE_CTR" \
+  /opt/hermes-agent/.venv/bin/python -I -c 'import sqlite3; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version'
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec "$SMOKE_CTR" hermes gateway run --help 2>&1)"
 need "chat --oneshot exists" grep -q -- '--oneshot' <<<"$(docker exec "$SMOKE_CTR" hermes chat --help 2>&1)"
 need "acp subcommand exists" docker exec "$SMOKE_CTR" hermes acp --help >/dev/null 2>&1

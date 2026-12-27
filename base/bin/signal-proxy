@@ -27,6 +27,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import select
 import signal
 import socket
 import sys
@@ -214,14 +215,18 @@ def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -
 
     req_id = req.get("id")
 
-    # Even in `all` mode, block account-admin methods and any local-file
-    # parameters (attachments, previewImage, avatar, sticker) so hs-hermes can
-    # never exfiltrate /data/signal-cli keys via signal-cli file reads.
+    # Even in `all` mode, block account-admin methods, unsafe attachment IDs,
+    # and any local-file parameters (attachments, previewImage, avatar, sticker)
+    # so hs-hermes can never exfiltrate /data/signal-cli keys via signal-cli file reads.
     if mode == "all":
         if method in _ADMIN_METHODS or method not in _ALL_MODE_METHODS:
             return None, False, f"method '{method}' is not allowed over signal-proxy"
         if _has_forbidden_attachment(params):
             return None, False, "local-file parameters (attachments/avatar/previewImage/sticker) are disabled in hs-signal"
+        if method == "getAttachment":
+            aid = params.get("id")
+            if not isinstance(aid, str) or not aid or "/" in aid or "\\" in aid or ".." in aid or any(ord(c) < 32 for c in aid):
+                return None, False, "invalid attachment id"
         out = {"jsonrpc": "2.0", "method": method, "params": params}
         if "id" in req:
             out["id"] = req_id
@@ -449,9 +454,29 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             headers_sent = True
 
+            def _readline_with_keepalive() -> bytes:
+                """Read one SSE line from upstream, emitting SSE comment keepalives every 45s
+                so clients do not log false idle-timeout warnings during quiet periods."""
+                raw_fp = getattr(resp.fp, "raw", None)
+                sock = getattr(raw_fp, "_sock", None) if raw_fp is not None else None
+                while True:
+                    has_buffered = False
+                    if hasattr(resp.fp, "peek"):
+                        try:
+                            has_buffered = bool(resp.fp.peek(1))
+                        except Exception:
+                            has_buffered = True
+                    if sock is not None and not has_buffered:
+                        rlist, _, _ = select.select([sock], [], [], 45.0)
+                        if not rlist:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            continue
+                    return resp.readline(65536)
+
             if MODE == "all":
                 while True:
-                    line = resp.readline(65536)
+                    line = _readline_with_keepalive()
                     if not line:
                         break
                     self.wfile.write(line)
@@ -462,7 +487,7 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             buf_bytes = 0
             dropping = False
             while True:
-                line = resp.readline(65536)
+                line = _readline_with_keepalive()
                 if not line:
                     break
                 if line in (b"\n", b"\r\n"):

@@ -193,7 +193,7 @@ common_flags() {
   done < <(sidecar_names)
   printf '%s\n' \
     --init --restart unless-stopped \
-    --network "$NET" --add-host "gateway.docker.internal:$gw" \
+    --network "$NET" --dns 127.0.0.254 --add-host "gateway.docker.internal:$gw" \
     --cap-drop ALL --security-opt no-new-privileges \
     --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
     --read-only \
@@ -245,10 +245,10 @@ sidecar_token() {
 }
 
 create_signal() {
-  # Each signal-cli process unpacks ~32 MB of libsignal (plus SQLite) into /tmp,
-  # and `link` overlaps with the daemon: two copies don't fit in 64 MB.
+  # Each signal-cli process unpacks stripped ~20 MB libsignal (plus SQLite) into
+  # /tmp, and `link` overlaps with the daemon: 128 MB gives comfortable headroom.
   local img="$1" flags=() mem=512m tmpfs=128m; mapfile -t flags < <(common_flags)
-  if low_mem; then mem=384m; fi
+  if low_mem; then mem=320m; fi
   docker_create --name "$HS_SIGNAL_CTR" "${flags[@]}" \
     --hostname signal --network-alias signal --ip "$HS_SIGNAL_IP" \
     --user 1001:1001 --memory "$mem" --pids-limit 256 \
@@ -282,10 +282,9 @@ create_browser() {
       "$img"
     return
   fi
-  # 768m gives heavy pages headroom (with chromium-headless-shell) while
-  # oom-score-adj=500 ensures the browser is always reclaimed first if the
-  # 2 GB VM ever feels global memory pressure.
-  if low_mem; then mem=768m; shm=128m; tmpfs=256m; oom_adj=500; fi
+  # 512m on 2 GB VMs keeps hs-hermes (1024m) + hs-browser (512m) + hs-signal (320m)
+  # = 1856m < 1990m host RAM, and oom-score-adj=500 reclaims Chromium first under pressure.
+  if low_mem; then mem=512m; shm=128m; tmpfs=192m; oom_adj=500; fi
   [ -d /usr/local/share/ca-certificates ] && extra+=(-v /usr/local/share/ca-certificates:/usr/local/share/ca-certificates:ro)
   docker_create --name "$HS_BROWSER_CTR" "${flags[@]}" \
     --hostname browser --network-alias browser --ip "$HS_BROWSER_IP" \
@@ -331,7 +330,7 @@ create_sidecar() {
       --hostname "$name" --network-alias "$name" \
       --user "$SC_USER" --memory "$mem" --pids-limit "$SC_PIDS_LIMIT" \
       --tmpfs "/tmp:rw,nosuid,size=$SC_TMPFS_SIZE" \
-      -e "HERMES_SIGNAL_ROLE=sidecar-container" -e "HS_SIDECAR_NAME=$name" -e HOME=/tmp \
+      -e "HERMES_SIGNAL_ROLE=sidecar-container" -e "HS_SIDECAR_NAME=$name" -e "HOME=${SC_DATA_MOUNT:-/tmp}" \
       -e "HS_ALLOWED_CLIENT_IP=$HS_HERMES_IP" \
       "${extra[@]}" \
       "$SC_IMAGE"
@@ -353,7 +352,7 @@ create_hermes() {
   mapfile -t flags < <(common_flags)
   mem_mb="$(host_mem_mb)"
   if low_mem; then
-    mem=1280m; shm=128m; tmpfs=256m
+    mem=1024m; shm=128m; tmpfs=256m
   else
     mem="$((mem_mb - 768))m"
   fi
@@ -421,7 +420,7 @@ create_hermes() {
       --user 1000:1000 --memory "$mem" --pids-limit 2048 --shm-size "$shm" \
       -e MALLOC_ARENA_MAX=2 \
       -e AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
-      --tmpfs "/tmp:rw,exec,nosuid,size=$tmpfs" \
+      --tmpfs "/tmp:rw,noexec,nosuid,size=$tmpfs" \
       -e HERMES_SIGNAL_ROLE=hermes-container -e HOME="$HOME" -e HERMES_HOME="$HERMES_HOME" \
       -e SIGNAL_HTTP_URL=http://signal:8080 \
       -v "$hdir:$HERMES_HOME" \
@@ -432,15 +431,50 @@ create_hermes() {
   )
 }
 
+stop_and_rm() {
+  local c running_ctrs=()
+  for c in "$@"; do
+    [ -n "$c" ] && running "$c" && running_ctrs+=("$c")
+  done
+  if [ "${#running_ctrs[@]}" -gt 0 ]; then
+    docker stop -t 15 "${running_ctrs[@]}" >/dev/null 2>&1 || true
+  fi
+  docker rm -f "$@" >/dev/null 2>&1 || true
+}
+
 wait_hermes_ready() {
-  local _
+  local _ st acct=""
   for _ in $(seq 1 150); do
-    docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf pid >/dev/null 2>&1 && return 0
-    running "$HS_HERMES_CTR" || break
+    if docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf pid >/dev/null 2>&1; then
+      st="$(docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status hermes-gateway 2>/dev/null || true)"
+      if grep -qE 'RUNNING|EXITED' <<<"$st"; then
+        break
+      fi
+    fi
+    running "$HS_HERMES_CTR" || { say "warning: $HS_HERMES_CTR exited during startup"; return 1; }
     sleep 2
   done
-  say "warning: Hermes' supervisor did not come up; see: docker logs $HS_HERMES_CTR"
-  return 1
+  docker exec "$HS_HERMES_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf pid >/dev/null 2>&1 \
+    || { say "warning: Hermes' supervisor did not come up; see: docker logs $HS_HERMES_CTR"; return 1; }
+  running "$HS_SIGNAL_CTR" || { say "warning: $HS_SIGNAL_CTR is not running; see: docker logs $HS_SIGNAL_CTR"; return 1; }
+  # If a Signal account is already linked, verify signal-cli's HTTP API actually
+  # answers before declaring an upgrade healthy (catches libsignal/startup crashes).
+  acct="$(docker exec "$HS_SIGNAL_CTR" /opt/hermes-signal/bin/signal-container-account 2>/dev/null || true)"
+  if [ -n "$acct" ]; then
+    local ok_sig=0
+    for _ in $(seq 1 30); do
+      if docker exec "$HS_HERMES_CTR" curl -fsS --noproxy '*' -m 5 -o /dev/null http://signal:8080/api/v1/check 2>/dev/null; then
+        ok_sig=1; break
+      fi
+      running "$HS_SIGNAL_CTR" || break
+      sleep 2
+    done
+    if [ "$ok_sig" != 1 ]; then
+      say "warning: $HS_SIGNAL_CTR failed API health check; see: docker logs $HS_SIGNAL_CTR"
+      return 1
+    fi
+  fi
+  return 0
 }
 
 lock_up() {
@@ -516,7 +550,7 @@ cmd_up() {
   mkdir -p "$HERMES_HOME/logs"
   local rm_ctrs=("$HS_HERMES_CTR" "$HS_BROWSER_CTR" "$HS_SIGNAL_CTR")
   for sc in "${scs[@]}"; do [ -n "$sc" ] && rm_ctrs+=("$(sidecar_ctr "$sc")"); done
-  docker rm -f "${rm_ctrs[@]}" >/dev/null 2>&1 || true
+  stop_and_rm "${rm_ctrs[@]}"
   create_signal "$simg" || die "could not create the signal container"
   if browser_enabled; then
     create_browser "$bimg" || die "could not create the browser container"
@@ -629,7 +663,7 @@ cmd_down() {
   while IFS= read -r sc; do
     [ -n "$sc" ] && ctrs+=("$sc")
   done < <(docker ps -a --filter "name=^hs-" --format '{{.Names}}' 2>/dev/null || true)
-  docker rm -f "${ctrs[@]}" >/dev/null 2>&1 || true
+  stop_and_rm "${ctrs[@]}"
   echo "containers removed (state lives in the volumes)"
 }
 
@@ -725,6 +759,7 @@ cmd_check() {
     fi
   done
   chk "hermes resolves the signal container" docker exec "$HS_HERMES_CTR" getent hosts signal
+  chk "external DNS from hermes is blocked" docker exec "$HS_HERMES_CTR" sh -c '! getent hosts example.com >/dev/null 2>&1'
   # Test direct internet block against a literal IP so DNS errors cannot mask a bypass.
   chk "direct internet from hermes is blocked" docker exec "$HS_HERMES_CTR" sh -c 'curl -sS --noproxy "*" -m 5 -o /dev/null https://1.1.1.1 >/dev/null 2>&1; rc=$?; [ "$rc" -eq 28 ] || [ "$rc" -eq 7 ]'
   chk "direct internet from signal is blocked" docker exec "$HS_SIGNAL_CTR" sh -c 'timeout 5 bash -c "exec 3<>/dev/tcp/93.184.216.34/443" >/dev/null 2>&1; rc=$?; [ "$rc" -eq 124 ] || [ "$rc" -eq 1 ]'

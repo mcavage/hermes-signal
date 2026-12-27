@@ -15,7 +15,7 @@
 #      update for `hermes-signal status`/`doctor` (and optionally messages the
 #      operator on Signal if HERMES_KIT_NOTIFY_ROOT_UPDATE=true).
 #
-#   hermes-autoupdate [daemon]   run the daily 01:00 PT scheduler (single instance)
+#   hermes-autoupdate [daemon]   run the daily 00:30 PT scheduler (single instance)
 #   hermes-autoupdate --now      run one check -> upgrade -> root-check cycle right now
 #   hermes-autoupdate --next     print the next scheduled maintenance window
 set -uo pipefail
@@ -271,6 +271,12 @@ run_update() {
   fi
 
   check_root_workload_update
+  # Keep the 89 MB cloud volume lean: remove legacy signal-cli stickers/avatars
+  # and prune cached attachments older than 7 days.
+  if [ -d "$SIGNAL_DIR" ]; then
+    as_root rm -rf "$SIGNAL_DIR/stickers" "$SIGNAL_DIR/avatars" 2>/dev/null || true
+    [ -d "$SIGNAL_DIR/attachments" ] && as_root find "$SIGNAL_DIR/attachments" -type f -mtime +7 -delete 2>/dev/null || true
+  fi
   return "$rc"
 }
 
@@ -303,19 +309,29 @@ if ! flock -n 7; then
   exit 0
 fi
 echo "$$" > "$HS_AUTOUPDATE_PID"
-trap 'safe_auto_save || true; rm -f "$HS_AUTOUPDATE_PID"; exit 0' INT TERM EXIT
+on_shutdown() {
+  trap - INT TERM EXIT
+  safe_auto_save || true
+  rm -f "$HS_AUTOUPDATE_PID"
+  exit 0
+}
+trap on_shutdown INT TERM EXIT
+
+# Periodic persistence cadence (15 min) minimizes worst-case state loss if the
+# cloud VM stops without delivering SIGTERM to background daemons.
+SAVE_INTERVAL_SECS=900
 
 if [ "$AUTOUPDATE_ENABLED" = 0 ]; then
   log "auto-update disabled (autoUpdate=false); keeping periodic cloud-volume persistence active"
   while :; do
+    sleep "$SAVE_INTERVAL_SECS" & wait $!
     if [ -d "$HERMES_HOME" ]; then
       safe_auto_save || true
     fi
-    sleep 1800 & wait $!
   done
 fi
 
-# Schedule the upcoming 01:00 Pacific window (keep an existing valid future slot
+# Schedule the upcoming maintenance window (keep an existing valid future slot
 # so restarts don't lose a scheduled retry or manually-requested slot).
 now="$(date +%s)"
 cur="$(cat "$STATE_FILE" 2>/dev/null || echo "")"
@@ -325,25 +341,26 @@ fi
 log "scheduler started (daily at $UPDATE_TIME $TZ_NAME; next: $(fmt_epoch "$(cat "$STATE_FILE")"))"
 
 retries=0
-last_save=0
+# Avoid racing initial container boot; first periodic save fires after SAVE_INTERVAL_SECS.
+last_save="$now"
 while :; do
   next="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
   [[ "$next" =~ ^[0-9]+$ ]] || next="$(next_window)"
   now="$(date +%s)"
   # Periodically sync compact Hermes state to the cloud volume so skills,
   # cron, memories, scripts, and config survive recreates.
-  if [ $(( now - last_save )) -ge 1800 ] && [ -d "$HERMES_HOME" ]; then
+  if [ $(( now - last_save )) -ge "$SAVE_INTERVAL_SECS" ] && [ -d "$HERMES_HOME" ]; then
     safe_auto_save && last_save="$now" || true
   fi
   if [ "$next" -gt "$now" ]; then
     rem=$(( next - now ))
-    [ "$rem" -gt 1800 ] && rem=1800
+    [ "$rem" -gt "$SAVE_INTERVAL_SECS" ] && rem="$SAVE_INTERVAL_SECS"
     sleep "$rem" & wait $!
     continue
   fi
 
   # If the sandbox was stopped past the maintenance window and resumed later
-  # during the day, reschedule to the next 01:00 PT instead of interrupting work.
+  # during the day, reschedule to the next window instead of interrupting work.
   if [ $(( now - next )) -gt 7200 ]; then
     nxt="$(next_window)"
     echo "$nxt" > "$STATE_FILE"
@@ -365,4 +382,6 @@ while :; do
     log "retries exhausted; next attempt at $(fmt_epoch "$nxt")"
   fi
   echo "$nxt" > "$STATE_FILE"
+  # Flush fresh state right after the maintenance window (ahead of any +30m rotator).
+  safe_auto_save && last_save="$(date +%s)" || true
 done

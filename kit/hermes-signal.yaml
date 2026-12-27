@@ -30,7 +30,7 @@ args:
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Check daily (default 00:30 PT) for updated Hermes/Signal/Browser DHI images (auto-upgrades containers) and notify on Signal if the root sandbox image moved forward
+    description: Check daily (default 00:30 PT) for updated Hermes/Signal/Browser DHI images and auto-upgrade containers in place
     env: HERMES_KIT_AUTOUPDATE
   autoUpdateTime:
     default: "00:30"
@@ -42,6 +42,11 @@ args:
     pattern: '^[A-Za-z0-9._/+-]+$'
     description: IANA timezone for autoUpdateTime (default America/Los_Angeles)
     env: HERMES_KIT_AUTOUPDATE_TZ
+  notifyRootUpdate:
+    default: "false"
+    enum: ["true", "false"]
+    description: Send a Signal message when a newer root sandbox image is available (default false; status/doctor still report it)
+    env: HERMES_KIT_NOTIFY_ROOT_UPDATE
   hermesImage:
     default: docker.io/mcavage/hermes-signal-runtime:hermes
     description: Image for the Hermes container (DHI Python 3.14 + Hermes Agent). Must be public; the sandbox's Docker engine pulls it anonymously.
@@ -156,7 +161,7 @@ capabilities:
             set -eu
             if [ -d /var/lib/hermes-signal ]; then
               chmod 0755 /var/lib/hermes-signal
-              for f in hermes-state.tar.gz hermes-workspace.tar.gz; do
+              for f in hermes-state.tar.gz hermes-state.tar.gz.prev hermes-workspace.tar.gz; do
                 [ -f "/var/lib/hermes-signal/$f" ] && chown 1000:1000 "/var/lib/hermes-signal/$f" && chmod 0600 "/var/lib/hermes-signal/$f" || true
               done
             fi
@@ -185,7 +190,7 @@ capabilities:
           # Proxy and credential placeholder vars are listed explicitly: hook env
           # is deny-by-default and the containers get their egress/auth settings
           # from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE, MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_NOTIFY_ROOT_UPDATE, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE, MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
           description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1

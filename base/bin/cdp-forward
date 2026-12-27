@@ -28,7 +28,7 @@ dst_port = int(sys.argv[4])
 MANAGED = os.environ.get("HS_BROWSER_MANAGED", "0") == "1"
 BROWSER_BIN = os.environ.get("HS_BROWSER_BIN", "").strip()
 PROFILE = os.environ.get("HS_BROWSER_PROFILE", "/tmp/profile")
-IDLE_SECS = max(30, int(os.environ.get("HS_BROWSER_IDLE_SECS", "300")))
+IDLE_SECS = max(30, int(os.environ.get("HS_BROWSER_IDLE_SECS", "60")))
 CONN_IDLE_SECS = max(60, int(os.environ.get("HS_BROWSER_CONN_IDLE_SECS", "600")))
 MAX_CONNS = max(4, int(os.environ.get("HS_BROWSER_MAX_CONNS", "64")))
 ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
@@ -97,7 +97,8 @@ def _cgroup_mem_mb() -> int:
 def _chrome_cmd(bin_path: str) -> list[str]:
     base = os.path.basename(bin_path)
     is_headless_shell = "headless-shell" in base or "headless_shell" in base
-    v8_max_mb = 384 if _cgroup_mem_mb() <= 896 else 512
+    cgroup_mb = _cgroup_mem_mb()
+    v8_max_mb = 256 if cgroup_mb <= 640 else (384 if cgroup_mb <= 896 else 512)
     cmd = [bin_path]
     if not is_headless_shell:
         cmd.append("--headless=new")

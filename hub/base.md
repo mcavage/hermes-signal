@@ -4,7 +4,7 @@
 
 [![Docker Sandboxes](https://img.shields.io/badge/Docker_Sandboxes-workload_image-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/customize/)
 [![Docker Hardened Images](https://img.shields.io/badge/Docker_Hardened_Images-free_%26_open_source-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/products/hardened-images/)
-[![Hermes Agent](https://img.shields.io/badge/Hermes_Agent-seeded-FFD700?style=for-the-badge)](https://hermes-agent.nousresearch.com/)
+[![Hermes Agent](https://img.shields.io/badge/Hermes_Agent-thin_admin_plane-FFD700?style=for-the-badge)](https://hermes-agent.nousresearch.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](https://github.com/mcavage/hermes-signal/blob/main/LICENSE)
 
 ![amd64 | arm64](https://img.shields.io/badge/platforms-linux%2Famd64_%7C_linux%2Farm64-555)

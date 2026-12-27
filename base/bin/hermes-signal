@@ -350,8 +350,7 @@ persist_archive() {
       avail_kb="$(df -Pk "$HS_PERSIST_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
       cur_kb="$(du -sk "$dest" 2>/dev/null | awk '{print $1}')"
       if [ "$(( ${avail_kb:-0} - ${cur_kb:-0} ))" -ge 20480 ]; then
-        as_root cp -f "$dest" "${dest}.prev" 2>/dev/null || true
-        as_root chmod 0600 "${dest}.prev" 2>/dev/null || true
+        as_root install -o "$(id -u)" -g "$(id -g)" -m 0600 "$dest" "${dest}.prev" 2>/dev/null || true
         as_root sync "${dest}.prev" 2>/dev/null || true
       fi
     fi
@@ -431,6 +430,9 @@ cmd_save() {
         rm -f "$wtmp"
         ws_status="error"
       fi
+    elif [ -s "$HS_RESTORE_FAILED_FILE" ]; then
+      # Never delete persisted workspace archive when a prior restore failed.
+      ws_status="preserved_after_restore_failure"
     else
       if ! as_root rm -f "$HS_PERSIST_WORKSPACE" 2>/dev/null; then
         ws_status="error"
@@ -617,9 +619,8 @@ cmd_restore() {
 
   if [ -d "$stage/hermes-out" ]; then
     mkdir -p "$HERMES_HOME"
-    rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
-          "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
-          "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+    rm -f "$HERMES_HOME"/*.db-wal "$HERMES_HOME"/*.db-shm "$HERMES_HOME"/*.db-journal \
+          "$HERMES_HOME"/cron/*.db-wal "$HERMES_HOME"/cron/*.db-shm "$HERMES_HOME"/cron/*.db-journal
     cp -a "$stage/hermes-out/." "$HERMES_HOME/" \
       || { cleanup_restore; die "failed to restore $HERMES_HOME"; }
   fi

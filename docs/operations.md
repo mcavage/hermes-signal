@@ -12,10 +12,10 @@ curl -fsSL https://raw.githubusercontent.com/mcavage/hermes-signal/main/scripts/
 
 What the volume stores:
 - `/var/lib/hermes-signal/signal-cli/` — Signal identity keys (uid `1001`, bind-mounted only into `hs-signal`).
-- `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive (`~/.hermes`), auto-saved every 30 minutes and on `hermes-services stop`, auto-restored on recreate by `hermes-bootstrap`.
+- `/var/lib/hermes-signal/hermes-state.tar.gz` — compact Hermes user-state archive (`~/.hermes`), auto-saved every 15 minutes (with a previous-generation `.prev` fallback) and after daily maintenance, auto-restored on recreate by `hermes-bootstrap`.
 - `/var/lib/hermes-signal/hermes-workspace.tar.gz` — compact `~/workspace` archive (excludes `node_modules`, `.venv`, build caches; saved automatically whenever >= 20 MB headroom remains on the cloud volume), auto-restored on recreate by `hermes-bootstrap`.
 
-If either archive can't be restored, it is kept as `<archive>.unrestored-<timestamp>` instead of being overwritten by the next save.
+If either archive can't be restored, it is kept as `<archive>.unrestored` (when headroom permits) instead of being overwritten by the next save.
 
 Cloud volumes snapshot **on sandbox exit**, so always stop cleanly before removing a sandbox:
 
@@ -31,9 +31,10 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 
 | Argument | Default | Description |
 |---|---|---|
-| `autoUpdate` | `true` | Check daily for newer DHI container images (`hermes`, `signal`, `browser`), auto-upgrade containers in place, and alert on Signal if the root `sbx/shell` image moved forward |
+| `autoUpdate` | `true` | Check daily for newer DHI container images (`hermes`, `signal`, `browser`), auto-upgrade containers in place, and record pending root `sbx/shell` updates for `status`/`doctor` |
 | `autoUpdateTime` | `00:30` | Daily 24h `HH:MM` time in `autoUpdateTz` for in-place container updates (default `00:30` so an optional `01:00` root-VM rotator never collides) |
 | `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
+| `notifyRootUpdate` | `false` | Send a Signal message when a newer root `sbx/shell` image is available (off by default; `status`/`doctor` still show it) |
 | `browser` | `true` | Browser container mode: `true`/`chromium` (default, Chromium Headless Shell with real screenshots), `lightpanda` (~20 MB RAM, text-first DOM/JS, no pixel screenshots), or `false` (disabled) |
 | `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self chats/contacts/groups inside `hs-signal` before Hermes ever sees them; set `all` for a dedicated bot number |
 | `skillsRepo` | empty | Git URL of an [agentskills.io](https://agentskills.io) skills repo mounted via `skills.external_dirs` and fast-forwarded on each start if clean |
@@ -44,7 +45,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 | Layer | How it updates | Default schedule |
 |---|---|---|
 | **Containers** (`hs-hermes`, `hs-signal`, `hs-browser`) | `hermes-autoupdate` checks Docker Hub manifest digests through the proxy, saves state, and runs `hermes-containers upgrade` automatically | Daily at `00:30 PT` (`autoUpdateTime` / `autoUpdateTz`) |
-| **Root VM** (`sbx/shell` DHI base) | `hermes-autoupdate` alerts you on Signal when `WORKLOAD_IMAGE` moves forward; optional `scripts/setup-rotator.sh` automates recreate via a separate locked-down `sbx --cloud schedule` | Daily at `01:00 PT` (30 min after container updates) |
+| **Root VM** (`sbx/shell` DHI base) | `publish.yml` only republishes the root kit digest when `sbx/shell`, `base/`, `kit/`, or `kit-set/` change; `scripts/setup-rotator.sh` automates recreate via a separate locked-down `sbx --cloud schedule` | Daily at `01:00 PT` (30 min after container updates) |
 
 `scripts/setup-cloud.sh` configures both the 24/7 sandbox and the nightly root-VM rotator schedule by default (pass `--no-rotator` to skip). Create a Docker PAT at `https://app.docker.com/settings/personal-access-tokens` with **Read-only** (repo) + **Allow Cloud Sandboxes access (`sandbox:use`)** so the rotator can rotate your sandbox and pull images without write access to your Docker Hub repositories. To configure or update just the rotator schedule later:
 

@@ -14,7 +14,7 @@ Verified end-to-end on Docker Cloud Sandboxes (`--type micro`, 1 vCPU / 2 GiB â€
 
 - **Create time:** 11â€“12s (`sbx --cloud run --detach --type micro mcavage/hermes-signal:latest`).
 - **Disk usage (all 3 containers pulled & running):** 2.9 GB / 9.9 GB (30% used, 7.0 GB free).
-- **Memory usage (all 3 containers idle):** 286 MB / 1,994 MB (1,708 MB available).
+- **Memory usage (all 3 containers idle, pre-Chromium wake):** ~730 MB / 1,990 MB (~1.2 GB available; Chromium wakes on demand and shuts down after 60s idle).
 - **Lockdown & health (`hermes-signal doctor`):** 26/26 container lockdown checks passed (read-only rootfs, `cap_drop ALL`, non-root, no Docker socket, direct internet dropped for `hs-hermes` and `hs-signal`, proxy egress working, `hs-browser` Chromium renderer seccomp sandbox active over DevTools, `hs-hermes` running `Hermes Agent v1.0.8` on DHI Python 3.14, `gateway RUNNING` with `HTTPS_PROXY`, `auto-update` scheduled for `00:30 America/Los_Angeles`).
 - **Live inference (`hermes chat --oneshot`):** completed via Docker AI Models (`docker/inference` host proxy, zero API keys in sandbox).
 - **Auto-updater (`hermes-autoupdate --now`):** queried Docker Hub Registry v2 manifest digests through the sandbox proxy for all runtime containers and the root `WORKLOAD_IMAGE`.

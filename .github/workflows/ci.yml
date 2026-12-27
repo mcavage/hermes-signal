@@ -26,6 +26,7 @@ jobs:
               "kit/hermes-signal.yaml",
               "kit-set/hermes-signal-with-inference.yaml",
               "examples/sidecars/gog/kit/gog-mixin.yaml",
+              "examples/sidecars/wrangler/kit/wrangler-mixin.yaml",
               ".github/dependabot.yml",
               *sorted(glob.glob(".github/workflows/*.yml")),
           ]
@@ -56,4 +57,5 @@ jobs:
             scripts/rotate-cloud-sandbox.sh \
             scripts/smoke.sh \
             scripts/test-unit.sh \
-            examples/sidecars/gog/entrypoint.sh
+            examples/sidecars/gog/entrypoint.sh \
+            examples/sidecars/wrangler/entrypoint.sh

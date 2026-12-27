@@ -6,10 +6,11 @@ name: publish
 # workload image (<5 MB on top of sbx/shell) and the three DHI-based container
 # images (hermes, signal, browser), smoke-test on amd64 and arm64, and publish.
 #
-# Running sandboxes auto-check daily at 01:00 Pacific:
-#  * Newer hermes/signal/browser DHI images are pulled and rolled automatically.
-#  * If the root workload image (sbx/shell DHI base) moved forward, the sandbox
-#    messages the operator on Signal so they can recreate cleanly.
+# Running sandboxes auto-check daily at 00:30 Pacific:
+#  * Newer hermes/signal/browser/wrangler DHI images are pulled and rolled in place.
+#  * Only when the root workload image (sbx/shell, base/Dockerfile, base/bin,
+#    kit, or kit-set) actually changes does publish.yml publish a new root kit
+#    digest, triggering an optional 01:00 PT root-VM rotator schedule.
 #
 # Publishes four Docker Hub repos: hermes-signal-base (thin workload image),
 # hermes-signal-runtime (hermes, signal, browser DHI containers),
@@ -66,6 +67,7 @@ jobs:
       HAVE_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
+      publish_root: ${{ steps.plan.outputs.publish_root }}
       hermes: ${{ steps.plan.outputs.hermes }}
       hermes_commit: ${{ steps.plan.outputs.hermes_commit }}
       shell_digest: ${{ steps.plan.outputs.shell_digest }}
@@ -74,6 +76,7 @@ jobs:
       java_digest: ${{ steps.plan.outputs.java_digest }}
       node_digest: ${{ steps.plan.outputs.node_digest }}
       fp: ${{ steps.plan.outputs.fp }}
+      root_fp: ${{ steps.plan.outputs.root_fp }}
       date: ${{ steps.plan.outputs.date }}
       kit_version: ${{ steps.plan.outputs.kit_version }}
     steps:
@@ -111,10 +114,18 @@ jobs:
           node_digest="$(docker buildx imagetools inspect "$DHI_NODE" --format '{{.Manifest.Digest}}')"
           kit_version="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' kit/hermes-signal.yaml | head -n1)"
 
-          # Everything that determines the published bytes or the verdict of the smoke test.
+          # Full fingerprint (any runtime container, sidecar, or root VM input).
           fp="$({
             echo "$shell_digest"; echo "$python_digest"; echo "$debian_digest"; echo "$java_digest"; echo "$node_digest"; echo "$hermes"; echo "$hermes_commit"
             git ls-files base kit kit-set examples/sidecars scripts/smoke.sh scripts/test-unit.sh .github/workflows/publish.yml | LC_ALL=C sort | xargs sha256sum
+          } | sha256sum | cut -c1-12)"
+
+          # Root-VM-only fingerprint (sbx/shell base, thin admin plane, kit/kit-set).
+          # Inner container updates roll in place at 00:30 PT without changing the
+          # root kit digest, avoiding unnecessary nightly full-VM teardowns.
+          root_fp="$({
+            echo "$shell_digest"
+            git ls-files base/Dockerfile base/bin base/etc kit kit-set | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
           # signal-cli older than ~2 months can stop working against Signal's servers.
@@ -125,13 +136,23 @@ jobs:
           fi
 
           publish=true
-          if [ "$FORCE" != true ] && docker buildx imagetools inspect "docker.io/$NS/hermes-signal:fp-$fp" >/dev/null 2>&1; then
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "docker.io/$NS/hermes-signal-runtime:hermes-fp-$fp" >/dev/null 2>&1; then
             echo "::notice::Nothing changed (Hermes $hermes, sbx/shell ${shell_digest:7:12}, DHI bases, repo files): fp-$fp is already published."
             publish=false
           fi
 
+          publish_root=false
+          if [ "$publish" = true ]; then
+            if [ "$FORCE" = true ] || ! docker buildx imagetools inspect "docker.io/$NS/hermes-signal:root-$root_fp" >/dev/null 2>&1; then
+              publish_root=true
+            else
+              echo "::notice::Root VM inputs unchanged (root-$root_fp already published); publishing runtime container images only."
+            fi
+          fi
+
           {
             echo "publish=$publish"
+            echo "publish_root=$publish_root"
             echo "hermes=$hermes"
             echo "hermes_commit=$hermes_commit"
             echo "shell_digest=$shell_digest"
@@ -140,6 +161,7 @@ jobs:
             echo "java_digest=$java_digest"
             echo "node_digest=$node_digest"
             echo "fp=$fp"
+            echo "root_fp=$root_fp"
             echo "date=$(date -u +%Y%m%d)"
             echo "kit_version=$kit_version"
           } >> "$GITHUB_OUTPUT"
@@ -226,6 +248,8 @@ jobs:
     timeout-minutes: 30
     env:
       FP: ${{ needs.prepare.outputs.fp }}
+      ROOT_FP: ${{ needs.prepare.outputs.root_fp }}
+      PUBLISH_ROOT: ${{ needs.prepare.outputs.publish_root }}
       DATE: ${{ needs.prepare.outputs.date }}
       HERMES: ${{ needs.prepare.outputs.hermes }}
       KIT_VERSION: ${{ needs.prepare.outputs.kit_version }}
@@ -246,9 +270,11 @@ jobs:
           set -euo pipefail
           digest_of() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
           repo="docker.io/$NS/hermes-signal-base"
-          docker buildx imagetools create -t "$repo:cand-$FP" \
-            "$repo:ci-$FP-amd64" "$repo:ci-$FP-arm64"
-          echo "ref=$repo@$(digest_of "$repo:cand-$FP")" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH_ROOT" = "true" ]; then
+            docker buildx imagetools create -t "$repo:cand-$FP" \
+              "$repo:ci-$FP-amd64" "$repo:ci-$FP-arm64"
+            echo "ref=$repo@$(digest_of "$repo:cand-$FP")" >> "$GITHUB_OUTPUT"
+          fi
           rt="docker.io/$NS/hermes-signal-runtime"
           for role in hermes signal browser lightpanda wrangler; do
             docker buildx imagetools create -t "$rt:$role-cand-$FP" \
@@ -258,6 +284,7 @@ jobs:
 
       - name: Build and push candidate workload kit
         id: kit
+        if: needs.prepare.outputs.publish_root == 'true'
         run: |
           set -euo pipefail
           repo="docker.io/$NS/hermes-signal-workload"
@@ -275,6 +302,7 @@ jobs:
           echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
 
       - name: Validate candidate workload kit
+        if: needs.prepare.outputs.publish_root == 'true'
         run: kit-tck validate "${{ steps.kit.outputs.ref }}"
 
       - name: Build and push candidate wrangler mixin kit
@@ -298,6 +326,7 @@ jobs:
 
       - name: Build and push candidate kit set (pinned to immutable workload digest)
         id: set
+        if: needs.prepare.outputs.publish_root == 'true'
         run: |
           set -euo pipefail
           repo="docker.io/$NS/hermes-signal"
@@ -313,14 +342,12 @@ jobs:
           echo "version=$set_version" >> "$GITHUB_OUTPUT"
 
       - name: Validate candidate kit set
+        if: needs.prepare.outputs.publish_root == 'true'
         run: kit-tck validate "${{ steps.set.outputs.ref }}"
 
       - name: Promote validated candidate digests to public tags
         run: |
           set -euo pipefail
-          repo="docker.io/$NS/hermes-signal-base"
-          docker buildx imagetools create -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" \
-            "${{ steps.base.outputs.ref }}"
           rt="docker.io/$NS/hermes-signal-runtime"
           docker buildx imagetools create -t "$rt:hermes" -t "$rt:hermes-$DATE" -t "$rt:hermes-fp-$FP" \
             "${{ steps.base.outputs.hermes_ref }}"
@@ -332,15 +359,20 @@ jobs:
             "${{ steps.base.outputs.lightpanda_ref }}"
           docker buildx imagetools create -t "$rt:wrangler" -t "$rt:wrangler-$DATE" -t "$rt:wrangler-fp-$FP" \
             "${{ steps.base.outputs.wrangler_ref }}"
-          wrepo="docker.io/$NS/hermes-signal-workload"
-          docker buildx imagetools create -t "$wrepo:latest" -t "$wrepo:$DATE" -t "$wrepo:fp-$FP" -t "$wrepo:$KIT_VERSION" \
-            "${{ steps.kit.outputs.ref }}"
           wmrepo="docker.io/$NS/hermes-signal-wrangler"
           docker buildx imagetools create -t "$wmrepo:latest" -t "$wmrepo:$DATE" -t "$wmrepo:fp-$FP" -t "$wmrepo:${{ steps.wrangler_mixin.outputs.version }}" \
             "${{ steps.wrangler_mixin.outputs.ref }}"
-          srepo="docker.io/$NS/hermes-signal"
-          docker buildx imagetools create -t "$srepo:latest" -t "$srepo:$DATE" -t "$srepo:fp-$FP" -t "$srepo:${{ steps.set.outputs.version }}" \
-            "${{ steps.set.outputs.ref }}"
+          if [ "$PUBLISH_ROOT" = "true" ]; then
+            repo="docker.io/$NS/hermes-signal-base"
+            docker buildx imagetools create -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" -t "$repo:root-$ROOT_FP" \
+              "${{ steps.base.outputs.ref }}"
+            wrepo="docker.io/$NS/hermes-signal-workload"
+            docker buildx imagetools create -t "$wrepo:latest" -t "$wrepo:$DATE" -t "$wrepo:fp-$FP" -t "$wrepo:root-$ROOT_FP" -t "$wrepo:$KIT_VERSION" \
+              "${{ steps.kit.outputs.ref }}"
+            srepo="docker.io/$NS/hermes-signal"
+            docker buildx imagetools create -t "$srepo:latest" -t "$srepo:$DATE" -t "$srepo:fp-$FP" -t "$srepo:root-$ROOT_FP" -t "$srepo:${{ steps.set.outputs.version }}" \
+              "${{ steps.set.outputs.ref }}"
+          fi
 
       - name: Summary
         run: |
@@ -348,11 +380,15 @@ jobs:
             echo "### Published"
             echo
             echo "- Hermes release packaged on DHI Python 3.14: \`$HERMES\`"
-            echo "- Workload image (thin sbx/shell): \`${{ steps.base.outputs.ref }}\`"
             echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`, lightpanda \`${{ steps.base.outputs.lightpanda_ref }}\`, wrangler \`${{ steps.base.outputs.wrangler_ref }}\`"
-            echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"
-            echo "- Wrangler mixin kit: \`${{ steps.wrangler_mixin.outputs.ref }}\` (compose with \`--kit $NS/hermes-signal-wrangler:latest\`)"
-            echo "- Kit to run: \`${{ steps.set.outputs.ref }}\` (tags: latest, $DATE, ${{ steps.set.outputs.version }}, fp-$FP)"
+            echo "- Wrangler mixin kit: \`${{ steps.wrangler_mixin.outputs.ref }}\` (compose with \`--mixin $NS/hermes-signal-wrangler:latest\`)"
+            if [ "$PUBLISH_ROOT" = "true" ]; then
+              echo "- Workload image (thin sbx/shell): \`${{ steps.base.outputs.ref }}\`"
+              echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"
+              echo "- Kit to run: \`${{ steps.set.outputs.ref }}\` (tags: latest, $DATE, ${{ steps.set.outputs.version }}, fp-$FP, root-$ROOT_FP)"
+            else
+              echo "- Root VM kit unchanged (\`root-$ROOT_FP\`); only runtime containers promoted (in-place 00:30 PT upgrade, no root-VM rotation needed)."
+            fi
             echo
             echo "Run it: \`sbx run $NS/hermes-signal:latest\`"
             echo

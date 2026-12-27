@@ -87,18 +87,12 @@ def _check_policy(argv: list[str]) -> str | None:
                 break
             low = tok.lower()
             for flag in DENY_FLAGS:
+                # Match `--flag`, `--flag=val`, `-f`, `-f=val`, and attached
+                # short-flag forms like `-c/path` or clustered `-xc`.
                 if low == flag or low.startswith(flag + "="):
                     return f"flag '{flag}' is disabled over the agent bridge"
-    # Defense-in-depth deny check scans the first leading non-flag tokens.
-    deny_limit = max((len(r) for r in DENY_RULES), default=1) + 1
-    pos = _leading_positionals(argv, limit=max(2, deny_limit))
-    for blocked in DENY_RULES:
-        if _matches_tuple_anywhere(pos, blocked):
-            label = " ".join(blocked)
-            return (
-                f"subcommand '{label}' is disabled over the agent bridge "
-                "(run it from the sandbox admin shell via `hermes-signal sidecar exec`)"
-            )
+                if len(flag) == 2 and flag.startswith("-") and low.startswith(flag) and not low.startswith("--"):
+                    return f"flag '{flag}' is disabled over the agent bridge"
     if ALLOW_RULES:
         # Strict leading-prefix match directly on argv (no skipping leading flags)
         # so flag-value pairs cannot smuggle an unapproved subcommand past ALLOW.
@@ -106,6 +100,22 @@ def _check_policy(argv: list[str]) -> str | None:
         if not any(len(argv_low) >= len(rule) and argv_low[: len(rule)] == list(rule) for rule in ALLOW_RULES):
             lead = " ".join(argv_low[:2]) if argv_low else "<none>"
             return f"subcommand '{lead}' is not in CLI_ALLOW_SUBCOMMANDS"
+        # Defense-in-depth deny check on leading non-flag tokens (e.g. blocks
+        # denied verbs even if an allowlist rule was overly broad).
+        deny_limit = max((len(r) for r in DENY_RULES), default=1) + 1
+        pos = _leading_positionals(argv, limit=max(2, deny_limit))
+    else:
+        # Without ALLOW_RULES, scan leading positionals (up to 3 to preserve
+        # backward compat for search terms like `gmail search auth` while
+        # catching `--flag val auth`).
+        pos = _leading_positionals(argv, limit=2)
+    for blocked in DENY_RULES:
+        if _matches_tuple_anywhere(pos, blocked):
+            label = " ".join(blocked)
+            return (
+                f"subcommand '{label}' is disabled over the agent bridge "
+                "(run it from the sandbox admin shell via `hermes-signal sidecar exec`)"
+            )
     return None
 
 
@@ -312,6 +322,9 @@ class Handler(BaseHTTPRequestHandler):
             _exec_sem.release()
 
 
+_conn_sem = threading.BoundedSemaphore(max(16, MAX_CONCURRENT * 4))
+
+
 class ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -323,17 +336,44 @@ class ReusableHTTPServer(ThreadingHTTPServer):
         self.server_name = str(host)
         self.server_port = int(port)
 
+    def process_request(self, request, client_address):
+        if not _conn_sem.acquire(blocking=False):
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            _conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _conn_sem.release()
+
 
 def main() -> None:
     if not CLI_BIN or not os.access(CLI_BIN, os.X_OK):
         sys.stderr.write(f"cli-bridge: CLI_BIN is missing or not executable: {CLI_BIN!r}\n")
         raise SystemExit(1)
     srv = ReusableHTTPServer(("0.0.0.0", PORT), Handler)
+
+    def _shutdown(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     sys.stderr.write(f"cli-bridge: serving {CLI_BIN} on :{PORT}\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":

@@ -25,16 +25,20 @@ log="$HERMES_HOME/logs/kit-bootstrap.log"
 
 printf '=== hermes-bootstrap %s\n' "$(date -u +%FT%TZ)" >>"$log"
 
-# Keep an archive we couldn't restore under a unique name so the next auto-save
-# can never overwrite it, and mark restore-failed to inhibit blind overwrites.
+# Keep at most one unrestored copy (when >= 20 MB free on the cloud volume) so
+# a corrupt archive never fills the 89 MB volume, and mark restore-failed to
+# inhibit blind overwrites.
 set_aside() {
-  local src="$1" kept
-  kept="${src}.unrestored-$(date -u +%Y%m%d-%H%M%S)-$$"
-  if sudo -n mv -n "$src" "$kept" 2>>"$log"; then
+  local src="$1" kept avail_kb
+  kept="${src}.unrestored"
+  avail_kb="$(df -Pk "$(dirname "$src")" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [ "${avail_kb:-0}" -ge 20480 ] && sudo -n mv -f "$src" "$kept" 2>>"$log"; then
+    sudo -n chown 1000:1000 "$kept" 2>/dev/null || true
+    sudo -n chmod 0600 "$kept" 2>/dev/null || true
     sudo -n sync -f "$(dirname "$src")" 2>/dev/null || true
     echo "Kept unrestored archive as $kept" >&2
   else
-    echo "warning: could not set aside $src" >&2
+    echo "warning: could not set aside $src (low space or permission error)" >&2
   fi
   sudo -n install -d -m 0755 "$HS_LOCAL_STATE_DIR" 2>/dev/null || true
   printf '%s failed to restore %s\n' "$(date -u +%FT%TZ)" "$src" \
@@ -61,9 +65,8 @@ restore_one() {
 if [ "$HS_ROLE" = sandbox ] && [ -r "$HS_PERSIST_STATE" ] \
    && [ ! -f "$HERMES_HOME/state.db" ] && [ ! -f "$HERMES_HOME/.env" ]; then
   echo "Restoring persisted Hermes state from $HS_PERSIST_STATE ..."
-  rm -f "$HERMES_HOME"/state.db-wal "$HERMES_HOME"/state.db-shm \
-        "$HERMES_HOME"/kanban.db-wal "$HERMES_HOME"/kanban.db-shm \
-        "$HERMES_HOME"/projects.db-wal "$HERMES_HOME"/projects.db-shm
+  rm -f "$HERMES_HOME"/*.db-wal "$HERMES_HOME"/*.db-shm "$HERMES_HOME"/*.db-journal \
+        "$HERMES_HOME"/cron/*.db-wal "$HERMES_HOME"/cron/*.db-shm "$HERMES_HOME"/cron/*.db-journal
   if ! restore_one "$HS_PERSIST_STATE" "$HERMES_HOME" 268435456 "Hermes state"; then
     # Fall back to previous known-good generation if present.
     if [ -r "${HS_PERSIST_STATE}.prev" ]; then

@@ -42,16 +42,9 @@ SCHEDULE_NAME=""
 ROTATE_TIME="01:00"
 CRON_EXPR=""
 TIMEZONE="${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}"
-# Pin rotator script to this repo's exact git commit SHA when run from a
-# hermes-signal checkout so scheduled runs never pull an unrelated repo's SHA.
-if [ -n "${ROTATE_SCRIPT_REF:-}" ]; then
-  SCRIPT_REF="$ROTATE_SCRIPT_REF"
-elif git rev-parse --verify HEAD >/dev/null 2>&1 \
-     && git remote get-url origin 2>/dev/null | grep -q 'hermes-signal'; then
-  SCRIPT_REF="$(git rev-parse HEAD)"
-else
-  SCRIPT_REF="main"
-fi
+# Track `main` by default so schedules automatically receive rotator bugfixes
+# and sbx CLI version bumps; pass --script-ref <sha|tag> to pin explicitly.
+SCRIPT_REF="${ROTATE_SCRIPT_REF:-main}"
 DRY_RUN=0
 OPTIONAL=0
 KIT_ARGS=()

@@ -25,7 +25,7 @@ args:
   autoUpdate:
     default: "true"
     enum: ["true", "false"]
-    description: Check daily for updated Hermes/Signal/Browser DHI images (auto-upgrades containers) and notify on Signal if the root sandbox image moved forward
+    description: Check daily for updated Hermes/Signal/Browser DHI images and auto-upgrade containers in place
     env: HERMES_KIT_AUTOUPDATE
   autoUpdateTime:
     default: "00:30"
@@ -37,6 +37,11 @@ args:
     pattern: '^[A-Za-z0-9._/+-]+$'
     description: IANA timezone for autoUpdateTime (default America/Los_Angeles)
     env: HERMES_KIT_AUTOUPDATE_TZ
+  notifyRootUpdate:
+    default: "false"
+    enum: ["true", "false"]
+    description: Send a Signal message when a newer root sandbox image is available (default false; status/doctor still report it)
+    env: HERMES_KIT_NOTIFY_ROOT_UPDATE
   browser:
     default: "true"
     enum: ["true", "chromium", "lightpanda", "false"]

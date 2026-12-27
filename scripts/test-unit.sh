@@ -127,6 +127,12 @@ ok_att, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 6, "method": "getAttac
 assert ok_att is not None
 bad_att, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 7, "method": "getAttachment", "params": {"id": "att-1"}}, "+15550000000", "other-uuid", "note-to-self")
 assert bad_att is None
+# 6b. Even in `all` mode, path traversal getAttachment IDs are rejected
+for bad_id in ("../data/accounts.json", "a/b", "a\\b", "", "foo\x00bar"):
+    r_all, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 8, "method": "getAttachment", "params": {"id": bad_id}}, SELF_NUM, SELF_UUID, "all")
+    assert r_all is None, bad_id
+ok_all_att, _, _ = sp.build_safe_rpc({"jsonrpc": "2.0", "id": 9, "method": "getAttachment", "params": {"id": "att-safe-123"}}, SELF_NUM, SELF_UUID, "all")
+assert ok_all_att is not None
 
 # 7. Live HTTP test: unknown routes return 404 (never pass through)
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
@@ -212,7 +218,7 @@ env_ro.update({
     "CLI_PORT": str(port2),
     "CLI_ALLOW_SUBCOMMANDS": "whoami,deployments list,kv namespace list",
     "CLI_DENY_SUBCOMMANDS": "login,deploy,delete,execute",
-    "CLI_DENY_FLAGS": "-c,--config,--inspector-port",
+    "CLI_DENY_FLAGS": "-c,--config,--cwd,--env-file,--inspector-port",
     "HS_BRIDGE_TOKEN": token,
     "HS_ALLOWED_CLIENT_IP": "127.0.0.1",
 })
@@ -245,6 +251,9 @@ try:
             ["deployments", "list", "--config", "/tmp/evil.toml"],
             ["deployments", "list", "--config=/tmp/evil.toml"],
             ["deployments", "list", "-c", "/tmp/evil.toml"],
+            ["deployments", "list", "-c/tmp/evil.toml"],
+            ["deployments", "list", "--cwd", "/tmp"],
+            ["deployments", "list", "--env-file=/tmp/.env"],
             ["whoami", "--inspector-port=9229"],
             ["d1", "execute", "db"],
         ):
@@ -339,6 +348,11 @@ conn.execute("CREATE TABLE t (k TEXT)")
 conn.execute("INSERT INTO t VALUES ('survived')")
 conn.commit()
 conn.close()
+open(os.path.join(src, "state.db-journal"), "wb").write(b"stale-journal")
+os.makedirs(os.path.join(src, "__pycache__"))
+open(os.path.join(src, "__pycache__", "mod.cpython-314.pyc"), "wb").write(b"pyc")
+os.makedirs(os.path.join(src, "plugins", "foo", "tests"))
+open(os.path.join(src, "plugins", "foo", "tests", "test_x.py"), "w").write("pass\n")
 os.symlink("/etc/passwd", os.path.join(src, "dangling-link"))
 arc = os.path.join(td, "hermes.tgz")
 r = subprocess.run([sys.executable, "-I", "-B", bin_p, "create-hermes", src, arc], capture_output=True, text=True)
@@ -347,9 +361,18 @@ out = os.path.join(td, "restored-hermes")
 r2 = subprocess.run([sys.executable, "-I", "-B", bin_p, "extract", arc, out], capture_output=True, text=True)
 assert r2.returncode == 0, r2.stderr
 assert not os.path.exists(os.path.join(out, "dangling-link"))
+assert not os.path.exists(os.path.join(out, "state.db-journal"))
+assert not os.path.exists(os.path.join(out, "__pycache__"))
+assert not os.path.exists(os.path.join(out, "plugins", "foo", "tests"))
 c2 = sqlite3.connect(os.path.join(out, "state.db"))
 assert c2.execute("SELECT k FROM t").fetchall() == [("survived",)]
 c2.close()
+# Corrupt SQLite file (valid header, truncated/corrupt body) must FAIL loudly, never raw-copy
+bad_src = os.path.join(td, "bad-src")
+os.makedirs(bad_src)
+open(os.path.join(bad_src, "broken.db"), "wb").write(b"SQLite format 3\x00" + b"\xff" * 4096)
+r_bad = subprocess.run([sys.executable, "-I", "-B", bin_p, "create-hermes", bad_src, os.path.join(td, "bad.tgz")], capture_output=True, text=True)
+assert r_bad.returncode != 0, "expected create-hermes to fail on corrupt SQLite DB"
 PY
 
 # env_set: refuses to follow planted symlink at ~/.hermes/.env and supports batched writes
@@ -415,10 +438,12 @@ MOCK
   HS_SIDECARS_DIR="$tmp/etc-sc"
   HS_SIDECAR_TOKEN_DIR="$tmp/tokens"
 
-  # 5a. Zero sidecars + MCP gateway + kits-agent-context
+  # 5a. Zero sidecars + MCP gateway + kits-agent-context + DNS lockdown + noexec /tmp
   create_hermes "example/hermes:test" || exit 1
   grep -q "^NO_PROXY=localhost,127.0.0.1,signal,hermes,browser,172.30.0.10,172.30.0.11,172.30.0.12,mcp-gateway.docker.internal,gateway.docker.internal$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^172.30.0.10$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^127.0.0.254$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^/tmp:rw,noexec,nosuid,size=" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GH_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GITHUB_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^MCP_GATEWAY_URL$" "$MOCK_DOCKER_ARGS" || exit 1
@@ -447,6 +472,7 @@ grep -q 'cdn.quay.io:443' <<<"$sc_dry" || fail "rotator missing quay CDN"
 grep -q 'production.cloudflare.docker.com:443' <<<"$sc_dry" || fail "rotator missing Docker Hub cloudflare CDN"
 grep -q 'production.cloudfront.docker.com:443' <<<"$sc_dry" || fail "rotator missing Docker Hub cloudfront CDN"
 grep -q '\*\.amazonaws\.com:443' <<<"$sc_dry" || fail "rotator missing template upload S3 wildcard for mixins"
+grep -q 'raw\.githubusercontent\.com/mcavage/hermes-signal/main/scripts/rotate-cloud-sandbox\.sh' <<<"$sc_dry" || fail "rotator default SCRIPT_REF should track main"
 pass "cloud setup & rotator mixin unwrapping + dynamic registry allowlist passed"
 
 echo "All unit & security contract tests passed!"

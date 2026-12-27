@@ -8,8 +8,8 @@
 #   - OAuth credentials stored in /data/.config/.wrangler/config/default.toml
 #     (created via `hermes-signal sidecar exec wrangler wrangler login`)
 set -euo pipefail
-export HOME="${HOME:-/data}"
-export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/data/.config}"
+export HOME="/data"
+export XDG_CONFIG_HOME="/data/.config"
 export TMPDIR="${TMPDIR:-/tmp}"
 export WRANGLER_SEND_METRICS=false
 export WRANGLER_LOG="${WRANGLER_LOG:-none}"

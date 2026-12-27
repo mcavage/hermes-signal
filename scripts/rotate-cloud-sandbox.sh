@@ -380,7 +380,11 @@ if [ "$FORCE_ROTATE" != "1" ]; then
     for ref in "$EFFECTIVE_KIT" "${EFFECTIVE_MIXINS[@]}"; do
       meta="$(oci_inspect digest "$ref")" || die_code 14 "could not inspect OCI metadata for $ref"
       ref_created="$(printf '%s' "$meta" | python3 -I -B -c 'import json, sys; print(json.load(sys.stdin).get("created") or "")')"
-      if [ -n "$ref_created" ] && [ "$(iso_is_newer "$ref_created" "$cur_created")" = "1" ]; then
+      if [ -z "$ref_created" ]; then
+        log "warning: OCI artifact '$ref' has no created timestamp; cannot auto-detect updates for it"
+        continue
+      fi
+      if [ "$(iso_is_newer "$ref_created" "$cur_created")" = "1" ]; then
         log "kit/mixin '$ref' updated ($ref_created > sandbox $cur_created)"
         need_rotate=1
         break
@@ -463,9 +467,17 @@ sbx --cloud rm --force "$SANDBOX_NAME" </dev/null || die_code 18 "sbx --cloud rm
 # 4. Recreate with 4-tier resilience + rollback so the sandbox is NEVER left dead.
 build_run_args() {
   local mode="$1" # full | no-mcp | core-only | rollback
-  run_args=(--cloud run --detach --type "$SANDBOX_TYPE" --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
+  local use_template=0
+  if [ "$mode" = "rollback" ] && [ -z "$cur_img" ] && [ -n "$cur_tmpl" ]; then
+    use_template=1
+  fi
+  run_args=(--cloud run --detach --ttl "$SANDBOX_TTL" --name "$SANDBOX_NAME")
+  # `--template` only accepts `--type included` (paid shapes inherit sizing from template).
+  if [ "$use_template" = "0" ] || [ "$SANDBOX_TYPE" = "included" ]; then
+    run_args+=(--type "$SANDBOX_TYPE")
+  fi
   [ -n "$SANDBOX_VOLUME" ] && [ "$SANDBOX_VOLUME" != "none" ] && run_args+=(-v "${SANDBOX_VOLUME}:/var/lib/hermes-signal")
-  if [ -n "$SANDBOX_KIT_ARGS" ] && [ "$mode" != "rollback" ]; then
+  if [ -n "$SANDBOX_KIT_ARGS" ] && [ "$use_template" = "0" ]; then
     while IFS= read -r kv; do
       [ -n "$kv" ] && run_args+=(--kit-arg "$kv")
     done < <(split_list "$SANDBOX_KIT_ARGS")

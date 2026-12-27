@@ -2,9 +2,9 @@ name: bump-deps
 
 # Daily at 04:00 UTC (before the 05:23 UTC daily publish) + manual run:
 # checks checksum-pinned binary releases (signal-cli + libsignal, lightpanda,
-# gogcli) and the docker/inference mixin tag. Validates with scripts/test-unit.sh
-# before opening and squash-merging a PR so the 05:23 UTC publish.yml builds,
-# smoke-tests on amd64 + arm64, validates with kit-tck, and publishes.
+# gogcli, wrangler, sbx) and the docker/inference mixin tag. Validates with
+# scripts/test-unit.sh and opens/updates a PR for human review (never
+# auto-merges unreviewed upstream hashes).
 
 on:
   schedule:
@@ -32,7 +32,7 @@ jobs:
       - name: Run unit & contract tests on bumped tree
         run: scripts/test-unit.sh
 
-      - name: Open and merge pull request
+      - name: Open or update pull request for human review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,17 +46,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add base/Dockerfile.signal base/Dockerfile.lightpanda examples/sidecars/gog/Dockerfile kit-set/hermes-signal-with-inference.yaml scripts/rotate-cloud-sandbox.sh
+          git add base/Dockerfile.signal base/Dockerfile.lightpanda \
+            examples/sidecars/gog/Dockerfile examples/sidecars/wrangler/Dockerfile \
+            kit-set/hermes-signal-with-inference.yaml scripts/setup-cloud.sh scripts/rotate-cloud-sandbox.sh
           git commit -m "chore(deps): bump pinned upstream versions"
           head_sha="$(git rev-parse HEAD)"
           git push --force origin "$branch"
 
           body="$(cat <<EOF
-          Automated daily bump of checksum-pinned upstream versions:
+          Automated daily bump of checksum-pinned upstream versions (awaiting human review):
 
           $(cat /tmp/bump-summary.md)
 
-          \`scripts/test-unit.sh\` passed on \`${head_sha}\`. The daily \`publish.yml\` run (05:23 UTC) builds, runs \`scripts/smoke.sh\` on \`amd64\` + \`arm64\`, validates with \`kit-tck\`, and publishes to Docker Hub.
+          \`scripts/test-unit.sh\` passed on \`${head_sha}\`. Review the upstream release notes/checksums and merge to trigger \`publish.yml\` (\`amd64\` + \`arm64\` build, \`scripts/smoke.sh\`, \`kit-tck validate\`, and Docker Hub promotion).
           EOF
           )"
 
@@ -64,9 +66,7 @@ jobs:
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --body "$body"
           else
-            url="$(gh pr create --base main --head "$branch" \
+            gh pr create --base main --head "$branch" \
               --title "chore(deps): bump pinned upstream versions" \
-              --body "$body")"
-            pr="${url##*/}"
+              --body "$body"
           fi
-          gh pr merge "$pr" --squash --delete-branch --match-head-commit "$head_sha"
