@@ -20,7 +20,7 @@ ARG SQLITE_SHA256
 USER root
 RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl \
+      build-essential ca-certificates curl gzip tar \
  && rm -rf /var/lib/apt/lists/*; \
     (curl -fsSL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 60 \
       -o /tmp/sqlite.tar.gz \
