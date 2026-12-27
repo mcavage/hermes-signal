@@ -1,0 +1,82 @@
+# syntax=docker/sandbox-kit:3
+#
+# Single-reference kit set combining Hermes + Signal + Docker AI Models +
+# read-only Wrangler + read-only/agent-owned-Docs gog sidecars.
+#
+# Published as `mcavage/hermes-signal:full` so Docker Cloud Sandboxes'
+# `--type included` shape (which requires a single published kit reference
+# rather than client-side `--kit` assembly) can launch all four kits directly.
+schemaVersion: "3"
+kind: set
+displayName: Hermes Agent (Signal + gog + Wrangler)
+description: >-
+  Hermes Agent on Signal with Docker AI Models plus isolated read-only
+  Cloudflare Wrangler and read-only/agent-owned-Docs Google Workspace (gog)
+  sidecar containers.
+version: "3.0.0"
+licenses: [MIT]
+sourceUrl: https://github.com/mcavage/hermes-signal
+iconUrl: https://raw.githubusercontent.com/mcavage/hermes-signal/main/assets/icon.png
+
+args:
+  workload:
+    default: docker.io/mcavage/hermes-signal-workload:latest
+    pattern: '^[a-z0-9][a-z0-9._/:@-]*$'
+    description: The workload kit this set is built on
+    buildArg: WORKLOAD
+  gog:
+    default: docker.io/mcavage/hermes-signal-gog:latest
+    pattern: '^[a-z0-9][a-z0-9._/:@-]*$'
+    description: The isolated Google Workspace (gog) mixin kit
+    buildArg: GOG_MIXIN
+  wrangler:
+    default: docker.io/mcavage/hermes-signal-wrangler:latest
+    pattern: '^[a-z0-9][a-z0-9._/:@-]*$'
+    description: The isolated read-only Cloudflare Wrangler mixin kit
+    buildArg: WRANGLER_MIXIN
+  autoUpdate:
+    default: "true"
+    enum: ["true", "false"]
+    description: Check daily for updated Hermes/Signal/Browser/sidecar DHI images and auto-upgrade containers in place
+    env: HERMES_KIT_AUTOUPDATE
+  autoUpdateTime:
+    default: "00:30"
+    pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+    description: Daily time (24h HH:MM in autoUpdateTz) for in-place container updates (default 00:30 so an optional 01:00 root-VM rotator never collides)
+    env: HERMES_KIT_AUTOUPDATE_TIME
+  autoUpdateTz:
+    default: "America/Los_Angeles"
+    pattern: '^[A-Za-z0-9._/+-]+$'
+    description: IANA timezone for autoUpdateTime (default America/Los_Angeles)
+    env: HERMES_KIT_AUTOUPDATE_TZ
+  notifyRootUpdate:
+    default: "false"
+    enum: ["true", "false"]
+    description: Send a Signal message when a newer root sandbox image is available (default false; status/doctor still report it)
+    env: HERMES_KIT_NOTIFY_ROOT_UPDATE
+  browser:
+    default: "true"
+    enum: ["true", "chromium", "lightpanda", "false"]
+    description: Browser container mode — true/chromium (default, Chromium Headless Shell), lightpanda (~20 MB RAM, text-first DOM/JS), or false (disabled)
+    env: HERMES_KIT_BROWSER
+  signalMode:
+    default: note-to-self
+    enum: [note-to-self, all]
+    description: Signal visibility inside hs-signal (note-to-self drops all other chats/contacts/groups before Hermes ever sees them; all forwards every chat for a dedicated bot number)
+    env: HERMES_KIT_SIGNAL_MODE
+  skillsRepo:
+    default: ""
+    pattern: '^(https://[A-Za-z0-9./_-]+)?$'
+    description: Git URL of an agentskills.io skills repo to mount as skills.external_dirs (e.g. https://github.com/mcavage/skills)
+    env: HERMES_KIT_SKILLS_REPO
+  skillsRef:
+    default: ""
+    pattern: '^[A-Za-z0-9._/-]*$'
+    description: Branch or tag of skillsRepo (empty = default branch)
+    env: HERMES_KIT_SKILLS_REF
+
+kits:
+  - ref: ${{ kit.args.workload }}
+  - ref: docker.io/docker/inference:0.1.8
+  - ref: ${{ kit.args.gog }}
+  - ref: ${{ kit.args.wrangler }}

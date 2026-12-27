@@ -269,7 +269,7 @@ def bump_docker_inference(dry_run: bool) -> str | None:
     updated = text.replace(f"docker.io/docker/inference:{cur}", f"docker.io/docker/inference:{latest}", 1)
     if not dry_run:
         path.write_text(updated)
-        for script_rel in ("scripts/setup-cloud.sh", "scripts/rotate-cloud-sandbox.sh"):
+        for script_rel in ("kit-set/hermes-signal-full.yaml", "scripts/setup-cloud.sh", "scripts/rotate-cloud-sandbox.sh"):
             sp = ROOT / script_rel
             if sp.is_file():
                 st = sp.read_text()

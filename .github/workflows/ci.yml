@@ -25,6 +25,7 @@ jobs:
           files = [
               "kit/hermes-signal.yaml",
               "kit-set/hermes-signal-with-inference.yaml",
+              "kit-set/hermes-signal-full.yaml",
               "examples/sidecars/gog/kit/gog-mixin.yaml",
               "examples/sidecars/wrangler/kit/wrangler-mixin.yaml",
               ".github/dependabot.yml",

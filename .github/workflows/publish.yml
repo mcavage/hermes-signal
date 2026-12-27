@@ -367,6 +367,27 @@ jobs:
         if: needs.prepare.outputs.publish_root == 'true'
         run: kit-tck validate "${{ steps.set.outputs.ref }}"
 
+      - name: Build and push candidate full kit set (workload + inference + gog + wrangler)
+        id: set_full
+        if: needs.prepare.outputs.publish_root == 'true'
+        run: |
+          set -euo pipefail
+          repo="docker.io/$NS/hermes-signal"
+          docker buildx build kit-set/ -f kit-set/hermes-signal-full.yaml \
+            --build-arg "workload=${{ steps.kit.outputs.ref }}" \
+            --build-arg "gog=${{ steps.gog_mixin.outputs.ref }}" \
+            --build-arg "wrangler=${{ steps.wrangler_mixin.outputs.ref }}" \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=min \
+            -t "$repo:full-cand-$FP" \
+            --push
+          digest="$(docker buildx imagetools inspect "$repo:full-cand-$FP" --format '{{.Manifest.Digest}}')"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Validate candidate full kit set
+        if: needs.prepare.outputs.publish_root == 'true'
+        run: kit-tck validate "${{ steps.set_full.outputs.ref }}"
+
       - name: Promote validated candidate digests to public tags
         run: |
           set -euo pipefail
@@ -399,6 +420,8 @@ jobs:
             srepo="docker.io/$NS/hermes-signal"
             docker buildx imagetools create -t "$srepo:latest" -t "$srepo:$DATE" -t "$srepo:fp-$FP" -t "$srepo:root-$ROOT_FP" -t "$srepo:${{ steps.set.outputs.version }}" \
               "${{ steps.set.outputs.ref }}"
+            docker buildx imagetools create -t "$srepo:full" -t "$srepo:full-$DATE" -t "$srepo:full-fp-$FP" -t "$srepo:full-root-$ROOT_FP" \
+              "${{ steps.set_full.outputs.ref }}"
           fi
 
       - name: Summary

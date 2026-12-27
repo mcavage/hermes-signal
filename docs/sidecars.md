@@ -39,4 +39,6 @@ hermes-signal restart <name>
 
 > **Note for remote MCP servers (Cloudflare, Notion, Linear, etc.):** you don't need a sidecar — `hermes-signal` automatically wires Docker Sandboxes' MCP gateway into `~/.hermes/config.yaml` and disables Nous Portal's `connections` toolset by default. Pass `--static-mcp <catalog-id>` for predefined cloud catalog servers (or `sbx mcp add <name> --url <url>` locally), launch from the Docker Cloud Console UI for custom OAuth URLs like `https://mcp.cloudflare.com/mcp`, or use `sbx --cloud secret set-custom` + `--allow-network <host>:443` for CLI-managed proxy-injected bearer auth.
 
-See [`examples/sidecars/gog/`](../examples/sidecars/gog/) (Google Workspace) and [`examples/sidecars/wrangler/`](../examples/sidecars/wrangler/) (read-only Cloudflare Workers) for complete mixin kits using the reusable CLI bridge.
+See [`examples/sidecars/gog/`](../examples/sidecars/gog/) (Google Workspace, read-only + agent-owned Docs) and [`examples/sidecars/wrangler/`](../examples/sidecars/wrangler/) (read-only Cloudflare Workers) for complete mixin kits using the reusable CLI bridge.
+
+> **Docker Cloud `--type included` note:** `--type included` requires a **single** published `kind: set` reference (it cannot upload a client-assembled multi-`--kit` set). To run `gog` + `wrangler` on `--type included`, launch the published combined set `mcavage/hermes-signal:full` (`scripts/setup-cloud.sh --kit mcavage/hermes-signal:full`). Passing `--mixin` dynamically works on paid cloud shapes (`--type micro`, etc.) and local sandboxes.

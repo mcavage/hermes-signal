@@ -48,7 +48,8 @@ jobs:
           git checkout -B "$branch"
           git add base/Dockerfile.signal base/Dockerfile.lightpanda \
             examples/sidecars/gog/Dockerfile examples/sidecars/wrangler/Dockerfile \
-            kit-set/hermes-signal-with-inference.yaml scripts/setup-cloud.sh scripts/rotate-cloud-sandbox.sh
+            kit-set/hermes-signal-with-inference.yaml kit-set/hermes-signal-full.yaml \
+            scripts/setup-cloud.sh scripts/rotate-cloud-sandbox.sh
           git commit -m "chore(deps): bump pinned upstream versions"
           head_sha="$(git rev-parse HEAD)"
           git push --force origin "$branch"
