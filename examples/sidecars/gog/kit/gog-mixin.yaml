@@ -10,19 +10,20 @@
 # docker/inference, or build & push it as your own mixin kit.
 schemaVersion: "3"
 kind: mixin
-displayName: Google Workspace (gog) sidecar for Hermes
+displayName: Google Workspace (gog, read-only + agent-owned docs) sidecar for Hermes
 description: >-
-  Runs openclaw/gogcli in an isolated sidecar container (hs-gog) so Google
-  Workspace OAuth tokens stay out of hs-hermes while Hermes uses `gog` as a
-  normal CLI command.
-version: "1.0.0"
+  Runs openclaw/gogcli in an isolated sidecar container (hs-gog) with
+  container-enforced read-only access across Gmail, Calendar, Drive, Docs,
+  Sheets, Slides, Contacts, and Tasks, plus create/update ONLY on Google Docs
+  created by this agent (no sharing, ever).
+version: "1.1.0"
 licenses: [MIT]
 
 integrates: [hermes-signal]
 
 args:
   gogImage:
-    default: docker.io/REPLACE_ME/hermes-sidecar-gog:latest
+    default: docker.io/mcavage/hermes-signal-runtime:gog
     description: Multi-arch image built from examples/sidecars/gog/Dockerfile
     buildArg: GOG_IMAGE
 
@@ -43,14 +44,24 @@ capabilities:
       filename: AGENTS.md
       directory: /home/agent
       content: |
-        ## Google Workspace (`gog` sidecar)
+        ## Google Workspace (`gog` sidecar — read-only + agent-owned Docs)
 
         - The `gog` CLI is available on `PATH` (backed by an isolated sidecar
-          container `hs-gog`). Use it normally for Gmail, Calendar, Drive, and
-          Docs (for example `gog gmail search "is:unread" --json`).
-        - Google OAuth tokens live inside `hs-gog` and are unreachable from
-          here; `gog auth ...` is disabled over the bridge and managed by the
-          human from the sandbox admin shell.
+          container `hs-gog`).
+        - **Read-only** across Gmail (`gog gmail search`, `gog gmail get`,
+          `gog gmail thread get`), Calendar (`gog calendar events`, `gog calendar search`),
+          Drive (`gog drive ls`, `gog drive search`, `gog drive get`), Docs
+          (`gog docs cat`, `gog docs info`), Sheets (`gog sheets get`), Slides
+          (`gog slides info`, `gog slides read-slide`), Contacts, and Tasks.
+        - **Google Docs creation & editing (agent-owned only):**
+          - Create a private doc in My Drive root: `gog docs create "Title" --json`
+          - Write/update ONLY docs created by this agent (pipe content via stdin):
+            `gog docs write <docId> --markdown --replace --file -` or
+            `gog docs update <docId> --text "..."`
+          - Editing existing docs not created by this agent is blocked by the container.
+        - **Never allowed:** sending/drafting email, modifying calendar/drive/sheets/slides,
+          sharing or changing permissions, `--parent` folder inheritance, or `gog auth`.
+          Google OAuth tokens live inside `hs-gog` and are unreachable from here.
   - type: com.docker.sandbox/agent-context@2
     optional: true
     config: *ctx

@@ -47,6 +47,7 @@ for f in \
   base/bin/hs-state-archive \
   base/bin/signal-proxy \
   examples/sidecars/cli-bridge/cli-bridge-server.py \
+  examples/sidecars/gog/gog-policy.py \
   scripts/bump-deps.py \
   scripts/hub-describe.py; do
   python3 -I -B -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f" || fail "python AST $f"
@@ -261,6 +262,111 @@ try:
             assert p.returncode == 126 and "403" in p.stderr, (bad_argv, p)
 finally:
     srv2.terminate(); srv2.wait(timeout=5)
+
+# gog-policy.py end-to-end contract: read-only everywhere + create & update ONLY on agent-created docs + no sharing
+s3 = socket.socket(); s3.bind(("127.0.0.1", 0)); port3 = s3.getsockname()[1]; s3.close()
+with tempfile.TemporaryDirectory() as gtd:
+    mock_gog = os.path.join(gtd, "mock-gog")
+    open(mock_gog, "w").write("""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["docs", "create"]:
+    if "--json" in args:
+        print(json.dumps({"file": {"id": "AgentDocID_1234567890", "name": args[2]}}))
+    else:
+        print("id\\tAgentDocID_0987654321\\nname\\t" + args[2])
+else:
+    data = sys.stdin.read() if "--file" in args else ""
+    print("OK:" + " ".join(args) + (":" + data if data else ""))
+""")
+    os.chmod(mock_gog, 0o755)
+    owned_file = os.path.join(gtd, ".owned-docs.json")
+    env_gog = os.environ.copy()
+    env_gog.update({
+        "CLI_BIN": mock_gog,
+        "CLI_PORT": str(port3),
+        "CLI_ALLOW_SUBCOMMANDS": "gmail,calendar,drive,docs,sheets,slides,contacts,tasks",
+        "CLI_DENY_SUBCOMMANDS": "auth",
+        "CLI_POLICY_HOOK": os.path.abspath("examples/sidecars/gog/gog-policy.py"),
+        "GOG_OWNED_DOCS_FILE": owned_file,
+        "HS_BRIDGE_TOKEN": token,
+        "HS_ALLOWED_CLIENT_IP": "127.0.0.1",
+    })
+    srv3 = subprocess.Popen([sys.executable, "-I", "-B", "examples/sidecars/cli-bridge/cli-bridge-server.py"], env=env_gog, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        ready = False
+        for _ in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port3), timeout=0.2):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.1)
+        assert ready, "cli-bridge-server (gog) did not bind port"
+        shim = os.path.join(gtd, "gog")
+        shutil.copy("base/bin/hs-cli-shim", shim)
+        os.chmod(shim, 0o755)
+        authed = dict(os.environ, HS_CLI_SHIM_GOG=f"http://127.0.0.1:{port3}/exec", HS_CLI_TOKEN_GOG=token)
+
+        # Read-only queries allowed
+        for ok_argv in (
+            ["gmail", "search", "in:inbox", "--json"],
+            ["gmail", "thread", "get", "thr123"],
+            ["calendar", "events", "--today"],
+            ["drive", "ls"],
+            ["docs", "cat", "SomeoneElsesDoc12345"],
+            ["sheets", "get", "SheetId1234567", "A1:B2"],
+            ["slides", "read-slide", "DeckId1234567", "1"],
+        ):
+            p = subprocess.run([shim, *ok_argv], env=authed, capture_output=True, text=True)
+            assert p.returncode == 0, (ok_argv, p)
+
+        # Editing someone else's doc is blocked BEFORE and AFTER creating our own docs
+        p_unowned = subprocess.run([shim, "docs", "write", "SomeoneElsesDoc12345", "--text", "hi"], env=authed, capture_output=True, text=True)
+        assert p_unowned.returncode == 126 and "403" in p_unowned.stderr, p_unowned
+
+        # Creating docs records IDs (both --json and TSV output formats)
+        p_cr1 = subprocess.run([shim, "docs", "create", "Agent Notes", "--json"], env=authed, capture_output=True, text=True)
+        assert p_cr1.returncode == 0 and "AgentDocID_1234567890" in p_cr1.stdout, p_cr1
+        p_cr2 = subprocess.run([shim, "docs", "create", "Plain Notes"], env=authed, capture_output=True, text=True)
+        assert p_cr2.returncode == 0 and "AgentDocID_0987654321" in p_cr2.stdout, p_cr2
+
+        # Writing/updating agent-created docs succeeds (including stdin `--file -`)
+        p_w1 = subprocess.run([shim, "docs", "write", "AgentDocID_1234567890", "--markdown", "--replace", "--file", "-"], input="# Hello", env=authed, capture_output=True, text=True)
+        assert p_w1.returncode == 0 and "# Hello" in p_w1.stdout, p_w1
+        p_u2 = subprocess.run([shim, "docs", "update", "AgentDocID_0987654321", "--text", "append"], env=authed, capture_output=True, text=True)
+        assert p_u2.returncode == 0, p_u2
+
+        # Everything mutating/sharing/exfiltrating local files is blocked
+        for bad_argv in (
+            ["docs", "write", "SomeoneElsesDoc12345", "--text", "nope"],
+            ["docs", "update", "SomeoneElsesDoc12345", "--text", "nope"],
+            ["docs", "create", "Shared", "--parent", "SharedFolder1234"],
+            ["docs", "create", "Leak", "--file", "/data/.keyring-password"],
+            ["docs", "write", "AgentDocID_1234567890", "--file", "/data/.keyring-password"],
+            ["docs", "write", "AgentDocID_1234567890", "-f/data/.keyring-password"],
+            ["docs", "insert-person", "AgentDocID_1234567890"],
+            ["docs", "insert-image", "AgentDocID_1234567890"],
+            ["docs", "copy", "AgentDocID_1234567890"],
+            ["drive", "share", "AgentDocID_1234567890"],
+            ["drive", "unshare", "AgentDocID_1234567890"],
+            ["drive", "upload", "/tmp/x"],
+            ["drive", "delete", "AgentDocID_1234567890"],
+            ["gmail", "send", "--to", "a@b.com"],
+            ["gmail", "reply", "msg123"],
+            ["gmail", "drafts", "create"],
+            ["gmail", "thread", "modify", "thr123"],
+            ["calendar", "create", "--summary", "x"],
+            ["sheets", "update", "SheetId1234567", "A1", "x"],
+            ["contacts", "create", "--name", "x"],
+            ["tasks", "add", "x"],
+            ["auth", "list"],
+            ["--json", "gmail", "search", "in:inbox"],
+        ):
+            p = subprocess.run([shim, *bad_argv], env=authed, capture_output=True, text=True)
+            assert p.returncode == 126 and "403" in p.stderr, (bad_argv, p)
+    finally:
+        srv3.terminate(); srv3.wait(timeout=5)
 PY
 pass "cli-bridge + hs-cli-shim auth & policy tests passed"
 

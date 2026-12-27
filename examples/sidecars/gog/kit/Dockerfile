@@ -3,7 +3,7 @@
 # (single source of truth), substituting only the published image ref.
 ARG BASE_IMAGE=scratch
 FROM ${BASE_IMAGE}
-ARG GOG_IMAGE=docker.io/REPLACE_ME/hermes-sidecar-gog:latest
+ARG GOG_IMAGE=docker.io/mcavage/hermes-signal-runtime:gog
 USER root
 COPY gog.conf /etc/hermes-signal/sidecars.d/gog.conf
 RUN sed -i "s|^IMAGE=.*|IMAGE=${GOG_IMAGE}|" /etc/hermes-signal/sidecars.d/gog.conf \

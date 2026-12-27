@@ -1,12 +1,33 @@
 # Isolated `gog` (Google Workspace) Mixin Sidecar
 
-Runs [`openclaw/gogcli`](https://github.com/openclaw/gogcli) in an isolated sidecar container (`hs-gog`) using the reusable CLI-over-HTTP bridge (`examples/sidecars/cli-bridge/cli-bridge-server.py`) and an `sbx` mixin kit.
+Runs [`openclaw/gogcli`](https://github.com/openclaw/gogcli) in an isolated sidecar container (`hs-gog`) using the reusable CLI-over-HTTP bridge (`examples/sidecars/cli-bridge/cli-bridge-server.py`), a container-enforced policy hook (`examples/sidecars/gog/gog-policy.py`), and an `sbx` mixin kit.
 
-- **OAuth tokens stay out of `hs-hermes`:** stored in `/var/lib/hermes-signal/sidecars/gog` (uid `1002`, mode `0700`).
-- **Explicit subcommand allowlist:** `CLI_ALLOW_SUBCOMMANDS=gmail,calendar,drive,docs,sheets,slides,contacts,tasks` + `CLI_DENY_SUBCOMMANDS=auth`, authenticated by `HS_BRIDGE_TOKEN` + `HS_ALLOWED_CLIENT_IP=172.30.0.10`.
-- **Normal CLI UX for Hermes:** `CLI_SHIM=gog` mounts `hs-cli-shim` at `/usr/local/bin/gog:ro` inside `hs-hermes`.
+- **OAuth tokens stay out of `hs-hermes`:** stored in `/var/lib/hermes-signal/sidecars/gog` (uid `1002`, mode `0700`, persisted on `hermes-data` across rotations).
+- **Container-enforced read-only + agent-owned Docs policy:**
+  - Read-only across Gmail, Calendar, Drive, Docs, Sheets, Slides, Contacts, and Tasks (no send/reply/draft, no calendar mutations, no drive upload/delete/move/copy).
+  - Allows `gog docs create <title>` (private in My Drive root — `--parent` is blocked so docs cannot inherit folder sharing) and records each created Doc ID in `/data/.owned-docs.json` (uid `1002`, mode `0600`, invisible to `hs-hermes`).
+  - Allows `gog docs write|update|insert|edit|find-replace|sed|format|...` **only** on Doc IDs in `/data/.owned-docs.json` (`--file -` stdin pipe supported; local file paths blocked).
+  - **No sharing, ever:** `drive share`/`unshare`/`bulk`, `--parent`, `docs insert-person`, `docs insert-file-chip`, `gmail send`, and `auth` are all blocked with HTTP 403.
+- **Normal CLI UX for Hermes:** `CLI_SHIM=gog` mounts `hs-cli-shim` at `/usr/local/bin/gog:ro` inside `hs-hermes`, authenticated by `HS_BRIDGE_TOKEN` + `HS_ALLOWED_CLIENT_IP=172.30.0.10`.
 
-## 1. Build & push the sidecar image
+## 1. Launch with the published mixin (no build needed)
+
+CI publishes multi-arch (`amd64` + `arm64`) images daily to `mcavage/hermes-signal-runtime:gog` and `mcavage/hermes-signal-gog:latest`:
+
+```bash
+scripts/setup-cloud.sh --mixin mcavage/hermes-signal-gog:latest
+```
+
+Compose both `gog` and `wrangler` together:
+
+```bash
+scripts/setup-cloud.sh \
+  --mixin mcavage/hermes-signal-gog:latest \
+  --mixin mcavage/hermes-signal-wrangler:latest
+```
+
+<details>
+<summary>Or build &amp; push your own copy from source</summary>
 
 From the repo root:
 
@@ -14,11 +35,7 @@ From the repo root:
 docker buildx build --platform linux/amd64,linux/arm64 \
   -f examples/sidecars/gog/Dockerfile \
   -t docker.io/<your-user>/hermes-sidecar-gog:latest --push .
-```
 
-## 2. Build & compose the mixin kit
-
-```bash
 docker buildx build examples/sidecars/gog/kit \
   -f examples/sidecars/gog/kit/gog-mixin.yaml \
   --build-arg gogImage=docker.io/<your-user>/hermes-sidecar-gog:latest \
@@ -26,9 +43,9 @@ docker buildx build examples/sidecars/gog/kit \
   -t docker.io/<your-user>/hermes-gog-mixin:latest --push
 ```
 
-Compose `docker.io/<your-user>/hermes-gog-mixin:latest` alongside `mcavage/hermes-signal-workload` and `docker/inference` in a `kind: set` kit (or pass `--kit` when launching).
+</details>
 
-## 3. Authenticate once from the admin shell
+## 2. Authenticate once from the admin shell
 
 1. Create a **Desktop app** OAuth client in Google Cloud Console (enable Gmail / Calendar / Drive APIs) and download `credentials.json`.
 2. Copy it directly into the sidecar's private data dir (never into `~/workspace` or `~/.hermes`):

@@ -229,16 +229,19 @@ jobs:
           docker buildx build . -f examples/sidecars/wrangler/Dockerfile --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_NODE%:*}@${NODE_DIGEST}" \
             --load -t wrangler-under-test
+          docker buildx build . -f examples/sidecars/gog/Dockerfile --platform "$plat" "${labels[@]}" \
+            --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" \
+            --load -t gog-under-test
 
-      - name: Smoke test (workload + DHI hermes + signal-cli + Chromium + Lightpanda + Wrangler)
-        run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES" lightpanda-under-test wrangler-under-test
+      - name: Smoke test (workload + DHI hermes + signal-cli + Chromium + Lightpanda + Wrangler + gog)
+        run: scripts/smoke.sh workload-under-test hermes-under-test signal-under-test browser-under-test "$HERMES" lightpanda-under-test wrangler-under-test gog-under-test
 
       - name: Push per-arch images
         run: |
           arch="${{ matrix.arch }}"
           push() { docker tag "$1" "$2"; docker push "$2"; }
           push workload-under-test "docker.io/$NS/hermes-signal-base:ci-$FP-$arch"
-          for role in hermes signal browser lightpanda wrangler; do
+          for role in hermes signal browser lightpanda wrangler gog; do
             push "$role-under-test" "docker.io/$NS/hermes-signal-runtime:ci-$FP-$role-$arch"
           done
 
@@ -276,7 +279,7 @@ jobs:
             echo "ref=$repo@$(digest_of "$repo:cand-$FP")" >> "$GITHUB_OUTPUT"
           fi
           rt="docker.io/$NS/hermes-signal-runtime"
-          for role in hermes signal browser lightpanda wrangler; do
+          for role in hermes signal browser lightpanda wrangler gog; do
             docker buildx imagetools create -t "$rt:$role-cand-$FP" \
               "$rt:ci-$FP-$role-amd64" "$rt:ci-$FP-$role-arm64"
             echo "${role}_ref=$rt@$(digest_of "$rt:$role-cand-$FP")" >> "$GITHUB_OUTPUT"
@@ -324,6 +327,25 @@ jobs:
       - name: Validate candidate wrangler mixin kit
         run: kit-tck validate "${{ steps.wrangler_mixin.outputs.ref }}"
 
+      - name: Build and push candidate gog mixin kit
+        id: gog_mixin
+        run: |
+          set -euo pipefail
+          repo="docker.io/$NS/hermes-signal-gog"
+          ver="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' examples/sidecars/gog/kit/gog-mixin.yaml | head -n1)"
+          docker buildx build examples/sidecars/gog/kit -f examples/sidecars/gog/kit/gog-mixin.yaml \
+            --build-arg "gogImage=docker.io/$NS/hermes-signal-runtime:gog" \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=min \
+            -t "$repo:cand-$FP" \
+            --push
+          digest="$(docker buildx imagetools inspect "$repo:cand-$FP" --format '{{.Manifest.Digest}}')"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Validate candidate gog mixin kit
+        run: kit-tck validate "${{ steps.gog_mixin.outputs.ref }}"
+
       - name: Build and push candidate kit set (pinned to immutable workload digest)
         id: set
         if: needs.prepare.outputs.publish_root == 'true'
@@ -359,9 +381,14 @@ jobs:
             "${{ steps.base.outputs.lightpanda_ref }}"
           docker buildx imagetools create -t "$rt:wrangler" -t "$rt:wrangler-$DATE" -t "$rt:wrangler-fp-$FP" \
             "${{ steps.base.outputs.wrangler_ref }}"
+          docker buildx imagetools create -t "$rt:gog" -t "$rt:gog-$DATE" -t "$rt:gog-fp-$FP" \
+            "${{ steps.base.outputs.gog_ref }}"
           wmrepo="docker.io/$NS/hermes-signal-wrangler"
           docker buildx imagetools create -t "$wmrepo:latest" -t "$wmrepo:$DATE" -t "$wmrepo:fp-$FP" -t "$wmrepo:${{ steps.wrangler_mixin.outputs.version }}" \
             "${{ steps.wrangler_mixin.outputs.ref }}"
+          gmrepo="docker.io/$NS/hermes-signal-gog"
+          docker buildx imagetools create -t "$gmrepo:latest" -t "$gmrepo:$DATE" -t "$gmrepo:fp-$FP" -t "$gmrepo:${{ steps.gog_mixin.outputs.version }}" \
+            "${{ steps.gog_mixin.outputs.ref }}"
           if [ "$PUBLISH_ROOT" = "true" ]; then
             repo="docker.io/$NS/hermes-signal-base"
             docker buildx imagetools create -t "$repo:latest" -t "$repo:$DATE" -t "$repo:fp-$FP" -t "$repo:root-$ROOT_FP" \
@@ -380,8 +407,9 @@ jobs:
             echo "### Published"
             echo
             echo "- Hermes release packaged on DHI Python 3.14: \`$HERMES\`"
-            echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`, lightpanda \`${{ steps.base.outputs.lightpanda_ref }}\`, wrangler \`${{ steps.base.outputs.wrangler_ref }}\`"
+            echo "- Containers: hermes \`${{ steps.base.outputs.hermes_ref }}\`, signal \`${{ steps.base.outputs.signal_ref }}\`, browser \`${{ steps.base.outputs.browser_ref }}\`, lightpanda \`${{ steps.base.outputs.lightpanda_ref }}\`, wrangler \`${{ steps.base.outputs.wrangler_ref }}\`, gog \`${{ steps.base.outputs.gog_ref }}\`"
             echo "- Wrangler mixin kit: \`${{ steps.wrangler_mixin.outputs.ref }}\` (compose with \`--mixin $NS/hermes-signal-wrangler:latest\`)"
+            echo "- gog mixin kit: \`${{ steps.gog_mixin.outputs.ref }}\` (compose with \`--mixin $NS/hermes-signal-gog:latest\`)"
             if [ "$PUBLISH_ROOT" = "true" ]; then
               echo "- Workload image (thin sbx/shell): \`${{ steps.base.outputs.ref }}\`"
               echo "- Workload kit: \`${{ steps.kit.outputs.ref }}\`"

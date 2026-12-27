@@ -40,12 +40,16 @@ RUN set -eux; \
     /usr/local/bin/gog --version
 
 COPY --chmod=0755 examples/sidecars/cli-bridge/cli-bridge-server.py /opt/cli-bridge/server.py
+COPY --chmod=0644 examples/sidecars/gog/gog-policy.py /opt/cli-bridge/gog-policy.py
 COPY --chmod=0755 examples/sidecars/gog/entrypoint.sh /opt/cli-bridge/entrypoint.sh
 
 ENV CLI_BIN=/usr/local/bin/gog \
     CLI_PORT=8080 \
     CLI_ALLOW_SUBCOMMANDS=gmail,calendar,drive,docs,sheets,slides,contacts,tasks \
     CLI_DENY_SUBCOMMANDS=auth \
+    CLI_POLICY_HOOK=/opt/cli-bridge/gog-policy.py \
+    HOME=/data \
+    XDG_CONFIG_HOME=/data/.config \
     GOG_HOME=/data \
     GOG_KEYRING_BACKEND=file \
     DBUS_SESSION_BUS_ADDRESS=disabled:

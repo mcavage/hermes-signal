@@ -14,6 +14,9 @@ Environment variables:
   CLI_ALLOW_SUBCOMMANDS Optional comma-separated allowlist of leading subcommand prefixes
                         (single words like "whoami" or multi-word prefixes like "deployments list")
   CLI_DENY_FLAGS        Optional comma-separated flags to block (e.g. "-c,--config")
+  CLI_POLICY_HOOK       Optional absolute path to a Python module defining
+                        pre_exec(argv) -> str | None and/or
+                        post_exec(argv, rc, stdout, stderr) -> None
   CLI_TIMEOUT_SECS      Max seconds per invocation (default: 120)
   CLI_MAX_OUTPUT_BYTES  Max bytes captured for stdout/stderr each (default: 4194304)
   CLI_MAX_CONCURRENT    Max concurrent subprocesses (default: 4)
@@ -22,6 +25,7 @@ Environment variables:
 """
 import base64
 import hmac
+import importlib.util
 import json
 import os
 import signal
@@ -53,8 +57,23 @@ DENY_FLAGS = {
 }
 ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
 BRIDGE_TOKEN = os.environ.get("HS_BRIDGE_TOKEN", "").strip()
+POLICY_HOOK_PATH = os.environ.get("CLI_POLICY_HOOK", "").strip()
 
 _exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT)
+_policy_hook = None
+
+
+def _load_policy_hook():
+    if not POLICY_HOOK_PATH:
+        return None
+    if not os.path.isabs(POLICY_HOOK_PATH) or not os.path.isfile(POLICY_HOOK_PATH):
+        raise RuntimeError(f"CLI_POLICY_HOOK must be an existing absolute file path: {POLICY_HOOK_PATH!r}")
+    spec = importlib.util.spec_from_file_location("hs_cli_policy_hook", POLICY_HOOK_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load CLI_POLICY_HOOK: {POLICY_HOOK_PATH!r}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _leading_positionals(argv: list[str], limit: int = 3) -> list[str]:
@@ -303,12 +322,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             denied = _check_policy(argv)
+            if not denied and _policy_hook is not None and hasattr(_policy_hook, "pre_exec"):
+                denied = _policy_hook.pre_exec(argv)
             if denied:
                 self._send_json(403, {"error": denied})
                 return
 
             self.connection.settimeout(TIMEOUT + 15)
             rc, stdout, stderr = _run_bounded(argv, stdin_bytes)
+            if _policy_hook is not None and hasattr(_policy_hook, "post_exec"):
+                try:
+                    _policy_hook.post_exec(argv, rc, stdout, stderr)
+                except Exception as exc:
+                    sys.stderr.write(f"cli-bridge: post_exec hook error: {exc}\n")
             self._send_json(200, {
                 "exit_code": rc,
                 "stdout_b64": base64.b64encode(stdout).decode("ascii"),
@@ -357,8 +383,14 @@ class ReusableHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> None:
+    global _policy_hook
     if not CLI_BIN or not os.access(CLI_BIN, os.X_OK):
         sys.stderr.write(f"cli-bridge: CLI_BIN is missing or not executable: {CLI_BIN!r}\n")
+        raise SystemExit(1)
+    try:
+        _policy_hook = _load_policy_hook()
+    except Exception as exc:
+        sys.stderr.write(f"cli-bridge: failed to load policy hook: {exc}\n")
         raise SystemExit(1)
     srv = ReusableHTTPServer(("0.0.0.0", PORT), Handler)
 

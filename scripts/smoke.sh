@@ -9,8 +9,8 @@
 # Used by CI (.github/workflows/publish.yml); also runs locally on a built set.
 set -euo pipefail
 
-workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda] [wrangler]}"
-hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"; wrangler="${7:-}"
+workload="${1:?usage: smoke.sh <workload> <hermes> <signal> <browser> [expected-hermes-release] [lightpanda] [wrangler] [gog]}"
+hermes="${2:?}"; signal="${3:?}"; browser="${4:?}"; expect="${5:-}"; lightpanda="${6:-}"; wrangler="${7:-}"; gog="${8:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 SMOKE_ID="$$"
@@ -169,6 +169,59 @@ def call(argv, tok=None):
 
 assert call(["whoami"]) == 401, "expected 401 without token"
 for bad in (["deploy"], ["login"], ["deployments", "delete"], ["deployments", "list", "--config", "/tmp/x"]):
+    code = call(bad, tok="smoke-tok")
+    assert code == 403, f"expected 403 for {bad}, got {code}"
+PY
+    '
+fi
+
+if [ -n "$gog" ]; then
+  echo "== gog sidecar image: isolated read-only + agent-owned-docs gog on DHI Debian 13"
+  GG=(docker run --rm "${RO[@]}" -u 1002:1002 --tmpfs /data:rw,uid=1002,gid=1002,mode=0700 --entrypoint bash "$gog" -c)
+  need "gog binary present" "${GG[@]}" 'test -x /usr/local/bin/gog'
+  need "gog runs as non-root uid 1002" "${GG[@]}" '[ "$(id -u)" = 1002 ]'
+  need "gog --version runs in read-only container" "${GG[@]}" '/usr/local/bin/gog --version'
+  need "gog bridge enforces auth + read-only + owned-doc + no-sharing policy" docker run --rm "${RO[@]}" -u 1002:1002 \
+    --tmpfs /data:rw,uid=1002,gid=1002,mode=0700 \
+    -e HS_BRIDGE_TOKEN=smoke-tok -e HS_ALLOWED_CLIENT_IP=127.0.0.1 \
+    --entrypoint bash "$gog" -c '
+      python3 -I /opt/cli-bridge/server.py >/tmp/br.log 2>&1 &
+      pid=$!; trap "kill $pid 2>/dev/null || true" EXIT
+      python3 -I - << "PY"
+import json, time, urllib.error, urllib.request
+for _ in range(30):
+    try:
+        if urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2).status == 200:
+            break
+    except Exception:
+        time.sleep(0.2)
+else:
+    raise SystemExit("gog bridge /healthz never came up")
+
+def call(argv, tok=None):
+    hdr = {"Content-Type": "application/json"}
+    if tok:
+        hdr["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request("http://127.0.0.1:8080/exec", data=json.dumps({"argv": argv}).encode(), headers=hdr, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+assert call(["gmail", "search", "in:inbox"]) == 401, "expected 401 without token"
+for bad in (
+    ["auth", "list"],
+    ["gmail", "send", "--to", "a@b.com"],
+    ["gmail", "drafts", "create"],
+    ["calendar", "create", "--summary", "x"],
+    ["drive", "share", "1234567890abcd"],
+    ["drive", "delete", "1234567890abcd"],
+    ["docs", "create", "Shared", "--parent", "folder123456"],
+    ["docs", "write", "unownedDocId12345", "--text", "pwn"],
+    ["docs", "write", "unownedDocId12345", "--file", "/data/.keyring-password"],
+    ["docs", "insert-image", "unownedDocId12345"],
+):
     code = call(bad, tok="smoke-tok")
     assert code == 403, f"expected 403 for {bad}, got {code}"
 PY
