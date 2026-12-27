@@ -29,9 +29,12 @@ RUN set -eux; \
     url="https://github.com/openclaw/gogcli/releases/download/v${GOG_VERSION}/gogcli_${GOG_VERSION}_linux_${TARGETARCH}.tar.gz"; \
     curl -fsSL --retry 3 -o /tmp/gog.tar.gz "$url"; \
     echo "${sha}  /tmp/gog.tar.gz" | sha256sum -c -; \
-    tar -xzf /tmp/gog.tar.gz -C /usr/local/bin gog; \
-    chmod 0755 /usr/local/bin/gog; \
-    rm -f /tmp/gog.tar.gz; \
+    mkdir -p /tmp/gog-extract; \
+    tar -xzf /tmp/gog.tar.gz -C /tmp/gog-extract; \
+    bin="$(find /tmp/gog-extract -type f -name gog | head -n 1)"; \
+    [ -n "$bin" ] || { echo "gog binary not found in archive" >&2; exit 1; }; \
+    install -m 0755 "$bin" /usr/local/bin/gog; \
+    rm -rf /tmp/gog.tar.gz /tmp/gog-extract; \
     apt-get purge -y --auto-remove curl && rm -rf /var/lib/apt/lists/*; \
     echo 'gog:x:1002:1002::/data:/bin/bash' >> /etc/passwd; \
     echo 'gog:x:1002:' >> /etc/group; \

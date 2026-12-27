@@ -45,25 +45,26 @@ docker buildx build examples/sidecars/wrangler/kit \
 
 </details>
 
-## 2. Authenticate once from the admin shell
+## 2. Authenticate via `sbx --cloud secret set-custom` (recommended — token never enters the sandbox)
 
-Create a scoped **Read-only** Cloudflare API token at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) (e.g. Workers Scripts: Read, Workers Tail: Read, Workers Builds: Read, Account Settings: Read) and write it directly into the sidecar's private directory (never into `~/.hermes` or `~/workspace`):
+Create a scoped **Read-only** Cloudflare API token at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) (e.g. Workers Scripts: Read, Workers Tail/Observability: Read, Workers Builds: Read, Account Settings: Read) and store it in Docker Cloud Secrets bound ONLY to `api.cloudflare.com` with a per-sandbox random placeholder (passed only to `hs-wrangler` via `PASS_ENV=CLOUDFLARE_API_TOKEN`, never to `hs-hermes`):
 
 ```bash
 read -r -s -p "Cloudflare Read-Only Token: " CF_TOKEN && echo
-printf '%s\n' "$CF_TOKEN" | sbx --cloud exec -i hermes-signal sh -c '
-  sudo install -d -o 1003 -g 1003 -m 0700 /var/lib/hermes-signal/sidecars/wrangler
-  sudo tee /var/lib/hermes-signal/sidecars/wrangler/.token >/dev/null
-  sudo chown 1003:1003 /var/lib/hermes-signal/sidecars/wrangler/.token
-  sudo chmod 0600 /var/lib/hermes-signal/sidecars/wrangler/.token
-'
+printf '%s' "$CF_TOKEN" | sbx --cloud secret set-custom \
+  --name cloudflare-wrangler \
+  --host api.cloudflare.com \
+  --header Authorization \
+  --format 'Bearer %s' \
+  --env CLOUDFLARE_API_TOKEN \
+  --placeholder 'cf-{rand}' \
+  --value-stdin
 unset CF_TOKEN
-sbx --cloud exec hermes-signal /opt/hermes-signal/bin/hermes-containers restart
 ```
 
-*(Optional: if your token spans multiple Cloudflare accounts, also write your Account ID to `/var/lib/hermes-signal/sidecars/wrangler/.account-id` with the same `1003:1003` / `0600` ownership.)*
+*(Alternatively, you can store a token file inside `hs-wrangler`'s private `/data/.token` at `uid 1003`, mode `0600`; if your token spans multiple Cloudflare accounts, write your Account ID to `/var/lib/hermes-signal/sidecars/wrangler/.account-id` with `1003:1003` / `0600`.)*
 
-## 4. Verify from `hs-hermes`
+## 3. Verify from `hs-hermes`
 
 ```bash
 sbx --cloud exec hermes-signal hermes-signal doctor
