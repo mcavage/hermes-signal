@@ -39,7 +39,8 @@ ENV CLI_BIN=/usr/local/bin/wrangler \
     XDG_CONFIG_HOME=/data/.config \
     TMPDIR=/tmp \
     WRANGLER_SEND_METRICS=false \
-    WRANGLER_LOG=none \
+    WRANGLER_LOG=log \
+    WRANGLER_LOG_PATH=/tmp/wrangler.log \
     NO_COLOR=1
 
 USER 1003:1003

@@ -12,7 +12,8 @@ export HOME="/data"
 export XDG_CONFIG_HOME="/data/.config"
 export TMPDIR="${TMPDIR:-/tmp}"
 export WRANGLER_SEND_METRICS=false
-export WRANGLER_LOG="${WRANGLER_LOG:-none}"
+export WRANGLER_LOG="${WRANGLER_LOG:-log}"
+export WRANGLER_LOG_PATH="${WRANGLER_LOG_PATH:-/tmp/wrangler.log}"
 
 mkdir -p "$XDG_CONFIG_HOME" 2>/dev/null || true
 
