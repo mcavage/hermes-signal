@@ -25,7 +25,7 @@ args:
   wranglerImage:
     default: docker.io/mcavage/hermes-signal-runtime:wrangler
     description: Multi-arch image built from examples/sidecars/wrangler/Dockerfile
-    buildArg: WRANGLER_IMAGE
+    env: WRANGLER_SIDECAR_IMAGE
 
 capabilities:
   - type: com.docker.sandbox/network-policy@1
@@ -37,6 +37,36 @@ capabilities:
           - api.cloudflare.com:443
           - dash.cloudflare.com:443
           - tail.developers.workers.dev:443
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            install -d -m 0755 /etc/hermes-signal/sidecars.d
+            cat > /etc/hermes-signal/sidecars.d/wrangler.conf <<EOF
+            IMAGE=${WRANGLER_SIDECAR_IMAGE:-docker.io/mcavage/hermes-signal-runtime:wrangler}
+            USER=1003:1003
+            MEMORY=512m
+            MEMORY_LOW=384m
+            PIDS_LIMIT=128
+            TMPFS_SIZE=64m
+            DATA_MOUNT=/data
+            PORT=8080
+            HEALTH_PATH=/healthz
+            CLI_SHIM=wrangler
+            ENV=CLI_TIMEOUT_SECS=90
+            ENV=CLI_ALLOW_SUBCOMMANDS=whoami,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,hyperdrive list,secret list
+            ENV=CLI_DENY_SUBCOMMANDS=login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk,execute
+            ENV=CLI_DENY_FLAGS=-c,--config,--cwd,--env-file,--inspector-port
+            PASS_ENV=CLOUDFLARE_API_TOKEN
+            PASS_ENV=CLOUDFLARE_ACCOUNT_ID
+            AUTO_UPDATE=true
+            EOF
+            chmod 0644 /etc/hermes-signal/sidecars.d/wrangler.conf
+          user: "0"
+          env: [WRANGLER_SIDECAR_IMAGE]
+          description: Install root-owned hs-wrangler sidecar config
 
   - type: com.docker.sandbox/agent-context@1
     optional: true

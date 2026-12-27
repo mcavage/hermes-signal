@@ -25,7 +25,7 @@ args:
   gogImage:
     default: docker.io/mcavage/hermes-signal-runtime:gog
     description: Multi-arch image built from examples/sidecars/gog/Dockerfile
-    buildArg: GOG_IMAGE
+    env: GOG_SIDECAR_IMAGE
 
 capabilities:
   - type: com.docker.sandbox/network-policy@1
@@ -37,6 +37,33 @@ capabilities:
           - "*.googleapis.com:443"
           - oauth2.googleapis.com:443
           - accounts.google.com:443
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            install -d -m 0755 /etc/hermes-signal/sidecars.d
+            cat > /etc/hermes-signal/sidecars.d/gog.conf <<EOF
+            IMAGE=${GOG_SIDECAR_IMAGE:-docker.io/mcavage/hermes-signal-runtime:gog}
+            USER=1002:1002
+            MEMORY=256m
+            MEMORY_LOW=192m
+            PIDS_LIMIT=128
+            TMPFS_SIZE=64m
+            DATA_MOUNT=/data
+            PORT=8080
+            HEALTH_PATH=/healthz
+            CLI_SHIM=gog
+            ENV=CLI_ALLOW_SUBCOMMANDS=gmail,calendar,drive,docs,sheets,slides,contacts,tasks
+            ENV=CLI_DENY_SUBCOMMANDS=auth
+            ENV=CLI_POLICY_HOOK=/opt/cli-bridge/gog-policy.py
+            AUTO_UPDATE=true
+            EOF
+            chmod 0644 /etc/hermes-signal/sidecars.d/gog.conf
+          user: "0"
+          env: [GOG_SIDECAR_IMAGE]
+          description: Install root-owned hs-gog sidecar config
 
   - type: com.docker.sandbox/agent-context@1
     optional: true

@@ -125,7 +125,7 @@ jobs:
           # root kit digest, avoiding unnecessary nightly full-VM teardowns.
           root_fp="$({
             echo "$shell_digest"
-            git ls-files base/Dockerfile base/bin base/etc kit kit-set | LC_ALL=C sort | xargs sha256sum
+            git ls-files base/Dockerfile base/bin base/etc kit kit-set examples/sidecars/gog/kit examples/sidecars/wrangler/kit | LC_ALL=C sort | xargs sha256sum
           } | sha256sum | cut -c1-12)"
 
           # signal-cli older than ~2 months can stop working against Signal's servers.
@@ -315,7 +315,6 @@ jobs:
           repo="docker.io/$NS/hermes-signal-wrangler"
           ver="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' examples/sidecars/wrangler/kit/wrangler-mixin.yaml | head -n1)"
           docker buildx build examples/sidecars/wrangler/kit -f examples/sidecars/wrangler/kit/wrangler-mixin.yaml \
-            --build-arg "wranglerImage=docker.io/$NS/hermes-signal-runtime:wrangler" \
             --platform linux/amd64,linux/arm64 \
             --provenance=mode=min \
             -t "$repo:cand-$FP" \
@@ -334,7 +333,6 @@ jobs:
           repo="docker.io/$NS/hermes-signal-gog"
           ver="$(sed -n 's/^version: *"\{0,1\}\([0-9][^"]*\)"\{0,1\} *$/\1/p' examples/sidecars/gog/kit/gog-mixin.yaml | head -n1)"
           docker buildx build examples/sidecars/gog/kit -f examples/sidecars/gog/kit/gog-mixin.yaml \
-            --build-arg "gogImage=docker.io/$NS/hermes-signal-runtime:gog" \
             --platform linux/amd64,linux/arm64 \
             --provenance=mode=min \
             -t "$repo:cand-$FP" \
