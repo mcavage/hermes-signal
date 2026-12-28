@@ -377,7 +377,7 @@ if [ "$FORCE_ROTATE" != "1" ]; then
     log "kit image moved forward: ${cur_d:0:19} -> ${new_d:0:19}"
   elif [ -n "$cur_created" ]; then
     need_rotate=0
-    for ref in "$EFFECTIVE_KIT" "${EFFECTIVE_MIXINS[@]}"; do
+    for ref in "$EFFECTIVE_KIT" ${EFFECTIVE_MIXINS[@]+"${EFFECTIVE_MIXINS[@]}"}; do
       meta="$(oci_inspect digest "$ref")" || die_code 14 "could not inspect OCI metadata for $ref"
       ref_created="$(printf '%s' "$meta" | python3 -I -B -c 'import json, sys; print(json.load(sys.stdin).get("created") or "")')"
       if [ -z "$ref_created" ]; then
@@ -404,7 +404,7 @@ fi
 # 0. Preflight: verify this runner's egress proxy can pull manifest + blobs
 #    (including CDN redirects) for EVERY target kit & mixin BEFORE stopping or
 #    deleting the running sandbox.
-for ref in "$EFFECTIVE_KIT" "${EFFECTIVE_MIXINS[@]}"; do
+for ref in "$EFFECTIVE_KIT" ${EFFECTIVE_MIXINS[@]+"${EFFECTIVE_MIXINS[@]}"}; do
   log "preflighting OCI manifest + blob fetch for $ref ..."
   oci_inspect preflight "$ref" >/dev/null \
     || die_code 15 "cannot fetch OCI blobs for '$ref' through egress proxy; aborting BEFORE stop/rm (re-run setup-rotator.sh so ALLOWED_HOSTS includes this registry's CDN)"
