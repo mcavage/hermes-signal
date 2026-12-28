@@ -168,7 +168,16 @@ def call(argv, tok=None):
         return e.code
 
 assert call(["whoami"]) == 401, "expected 401 without token"
-for bad in (["deploy"], ["login"], ["deployments", "delete"], ["deployments", "list", "--config", "/tmp/x"]):
+for bad in (
+    ["deploy"],
+    ["login"],
+    ["deployments", "delete"],
+    ["deployments", "list", "--config", "/tmp/x"],
+    ["d1", "execute", "db", "--local", "--command", "SELECT 1"],
+    ["d1", "execute", "db", "--remote", "--file", "/data/.token"],
+    ["d1", "execute", "db", "--remote", "--command", "DROP TABLE users"],
+    ["d1", "execute", "db", "--remote", "--command", "SELECT 1; DELETE FROM users"],
+):
     code = call(bad, tok="smoke-tok")
     assert code == 403, f"expected 403 for {bad}, got {code}"
 PY

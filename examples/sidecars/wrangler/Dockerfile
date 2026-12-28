@@ -27,15 +27,17 @@ RUN set -eux; \
     WRANGLER_SEND_METRICS=false HOME=/tmp /usr/local/bin/wrangler --version
 
 COPY --chmod=0755 examples/sidecars/cli-bridge/cli-bridge-server.py /opt/cli-bridge/server.py
+COPY --chmod=0644 examples/sidecars/wrangler/wrangler-policy.py /opt/cli-bridge/wrangler-policy.py
 COPY --chmod=0755 examples/sidecars/wrangler/entrypoint.sh /opt/cli-bridge/entrypoint.sh
 
 ENV CLI_BIN=/usr/local/bin/wrangler \
     CLI_PORT=8080 \
     CLI_TIMEOUT_SECS=90 \
-    CLI_ALLOW_SUBCOMMANDS="whoami,--version,-v,--help,-h,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,vectorize get,hyperdrive list,hyperdrive get,workflows list,workflows describe,workflows instances list,workflows instances describe,secret list" \
-    CLI_DENY_SUBCOMMANDS="login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk,execute" \
+    CLI_ALLOW_SUBCOMMANDS="whoami,--version,-v,--help,-h,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,d1 execute,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,vectorize get,hyperdrive list,hyperdrive get,workflows list,workflows describe,workflows instances list,workflows instances describe,secret list" \
+    CLI_DENY_SUBCOMMANDS="login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk" \
     CLI_DENY_FLAGS="-c,--config,--cwd,--env-file,--inspector-port,--install-skills,--profile" \
     CLI_ALLOW_CALLER_ENV="CLOUDFLARE_ACCOUNT_ID=^[a-fA-F0-9]{32}$" \
+    CLI_POLICY_HOOK=/opt/cli-bridge/wrangler-policy.py \
     HOME=/data \
     XDG_CONFIG_HOME=/data/.config \
     TMPDIR=/tmp \

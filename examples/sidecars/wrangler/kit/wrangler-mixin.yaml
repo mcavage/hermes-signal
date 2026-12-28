@@ -16,7 +16,7 @@ description: >-
   (hs-wrangler) with a strict read-only subcommand allowlist so Cloudflare
   credentials stay out of hs-hermes while Hermes can inspect Workers
   deployments, versions, bindings, and live tail logs.
-version: "1.1.0"
+version: "1.2.0"
 licenses: [MIT]
 
 integrates: [hermes-signal]
@@ -56,10 +56,11 @@ capabilities:
             HEALTH_PATH=/healthz
             CLI_SHIM=wrangler
             ENV=CLI_TIMEOUT_SECS=90
-            ENV=CLI_ALLOW_SUBCOMMANDS=whoami,--version,-v,--help,-h,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,vectorize get,hyperdrive list,hyperdrive get,workflows list,workflows describe,workflows instances list,workflows instances describe,secret list
-            ENV=CLI_DENY_SUBCOMMANDS=login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk,execute
+            ENV=CLI_ALLOW_SUBCOMMANDS=whoami,--version,-v,--help,-h,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,d1 execute,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,vectorize get,hyperdrive list,hyperdrive get,workflows list,workflows describe,workflows instances list,workflows instances describe,secret list
+            ENV=CLI_DENY_SUBCOMMANDS=login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk
             ENV=CLI_DENY_FLAGS=-c,--config,--cwd,--env-file,--inspector-port,--install-skills,--profile
             ENV=CLI_ALLOW_CALLER_ENV=CLOUDFLARE_ACCOUNT_ID=^[a-fA-F0-9]{32}$
+            ENV=CLI_POLICY_HOOK=/opt/cli-bridge/wrangler-policy.py
             ENV=WRANGLER_LOG=log
             ENV=WRANGLER_LOG_PATH=/tmp/wrangler.log
             PASS_ENV=CLOUDFLARE_API_TOKEN
@@ -94,6 +95,7 @@ capabilities:
           `wrangler versions view <id> --name <worker>`,
           `wrangler tail <worker> --format json`, `wrangler secret list --name <worker>`,
           `wrangler d1 list`, `wrangler d1 info <db>`,
+          `wrangler d1 execute <db> --remote --command "SELECT ..." --json` (read-only SQL only: `SELECT`/`WITH`/`EXPLAIN`/`PRAGMA table_info`; mutating SQL and `--file`/`--local` are blocked at the bridge),
           `wrangler kv namespace list`, `wrangler kv key list --namespace-id <id>`,
           `wrangler kv key get --namespace-id <id> <key>`,
           `wrangler r2 bucket list`, `wrangler r2 bucket info <bucket>`,
@@ -103,7 +105,8 @@ capabilities:
           `wrangler vectorize list`, `wrangler hyperdrive list`.
         - Cloudflare credentials live inside `hs-wrangler` and are unreachable
           from here; mutating commands (`deploy`, `delete`, `rollback`,
-          `secret put`, `login`, `logout`) are blocked at the bridge.
+          `secret put`, `login`, `logout`) and mutating D1 SQL (`INSERT`,
+          `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`) are blocked at the bridge.
   - type: com.docker.sandbox/agent-context@2
     optional: true
     config: *ctx

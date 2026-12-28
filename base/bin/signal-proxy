@@ -32,6 +32,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 
 LISTEN_HOST = sys.argv[1] if len(sys.argv) > 1 else "0.0.0.0"
 LISTEN_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
@@ -491,15 +492,27 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             reader_thread = threading.Thread(target=_upstream_reader, daemon=True)
             reader_thread.start()
 
+            last_write = time.monotonic()
+
+            def _send_keepalive() -> None:
+                nonlocal last_write
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                last_write = time.monotonic()
+
             def _readline_with_keepalive() -> bytes:
-                """Read one SSE line from upstream, emitting SSE comment keepalives
-                every SSE_KEEPALIVE_SECS (45s) so clients stay quiet during idle periods."""
+                """Read one SSE line from upstream, guaranteeing an SSE comment
+                keepalive at least every SSE_KEEPALIVE_SECS (45s) even when
+                upstream is silent or emitting filtered/comment-only traffic."""
                 while True:
+                    remaining = SSE_KEEPALIVE_SECS - (time.monotonic() - last_write)
+                    if remaining <= 0:
+                        _send_keepalive()
+                        remaining = SSE_KEEPALIVE_SECS
                     try:
-                        return line_q.get(timeout=SSE_KEEPALIVE_SECS)
+                        return line_q.get(timeout=remaining)
                     except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
+                        _send_keepalive()
 
             if MODE == "all":
                 while True:
@@ -508,6 +521,7 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(line)
                     self.wfile.flush()
+                    last_write = time.monotonic()
                 return
 
             buf: list[bytes] = []
@@ -517,6 +531,12 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                 line = _readline_with_keepalive()
                 if not line:
                     break
+                # Standalone SSE comment lines (e.g. signal-cli's `:\n` keepalives)
+                # do not require a blank line terminator; forward a clean keepalive
+                # immediately so clients never treat them as buffered partial events.
+                if line.startswith(b":") and not buf and not dropping:
+                    _send_keepalive()
+                    continue
                 if line in (b"\n", b"\r\n"):
                     if dropping:
                         dropping = False
@@ -532,8 +552,7 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                         if ln.startswith(b"data:")
                     ]
                     if not data_parts:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
+                        _send_keepalive()
                         continue
                     try:
                         payload = json.loads(b"\n".join(data_parts).decode("utf-8"))
@@ -543,6 +562,7 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                     if isinstance(payload, dict) and is_note_to_self_event(payload, self_num, self_uuid):
                         self.wfile.write(block)
                         self.wfile.flush()
+                        last_write = time.monotonic()
                 elif not dropping:
                     buf.append(line)
                     buf_bytes += len(line)

@@ -784,4 +784,135 @@ finally:
 PY
 pass "CLI bridge validated caller env passthrough passed"
 
+echo "== 9. Wrangler read-only D1 SQL policy + signal-proxy standalone SSE comment =="
+python3 - "$ROOT" <<'PY'
+import http.client
+import importlib.util
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("wrangler_policy", str(root / "examples/sidecars/wrangler/wrangler-policy.py"))
+wp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wp)
+
+# 9a. Allowed read-only D1 queries
+for argv in (
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "SELECT name FROM sqlite_master WHERE type='table' LIMIT 10;", "--json"],
+    ["d1", "execute", "--remote", "--json", "--command=WITH cte AS (SELECT id, created_at FROM messages WHERE body LIKE '%DROP TABLE%') SELECT CASE WHEN id > 0 THEN 'ok' ELSE 'no' END FROM cte LIMIT 20", "wildcare-db"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "/* comment */ SELECT replace(msg, 'a', 'b') FROM sessions -- trailing comment"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "PRAGMA table_info(usage_log)", "--json"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "EXPLAIN QUERY PLAN SELECT * FROM tenants LIMIT 5"],
+    ["d1", "execute", "--help"],
+    ["d1", "list"],
+):
+    err = wp.pre_exec(argv)
+    assert err is None, f"expected allow for {argv}, got: {err}"
+
+# 9b. Blocked mutating / injection / local / file D1 execute invocations
+for argv in (
+    ["d1", "execute", "wildcare-db", "--command", "SELECT 1"],  # missing --remote
+    ["d1", "execute", "wildcare-db", "--local", "--command", "SELECT 1"],
+    ["d1", "execute", "wildcare-db", "--remote", "--file", "/data/.token"],
+    ["d1", "execute", "wildcare-db", "--remote", "--persist-to", "/tmp/x", "--command", "SELECT 1"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "INSERT INTO t VALUES (1)"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "UPDATE t SET x=1"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "DELETE FROM t"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "DROP TABLE t"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "REPLACE INTO t VALUES (1)"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "ALTER TABLE t ADD COLUMN x INT"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "CREATE TABLE pwn (x INT)"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "ATTACH DATABASE '/tmp/x' AS pwn"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "VACUUM"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "SELECT 1; DROP TABLE t"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "SELECT 1; SELECT 2"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "WITH x AS (SELECT 1) DELETE FROM t"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "PRAGMA writable_schema = ON"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "PRAGMA journal_mode = DELETE"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "EXPLAIN DROP TABLE t"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "SELECT 'unterminated"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "/* unterminated"],
+    ["d1", "execute", "wildcare-db", "--remote", "--command", "SELECT load_extension('/tmp/x')"],
+    ["d1", "execute", "../etc/passwd", "--remote", "--command", "SELECT 1"],
+):
+    err = wp.pre_exec(argv)
+    assert err is not None, f"expected DENY for {argv}"
+
+# 9c. signal-proxy standalone `:\n` SSE comment line from upstream (signal-cli behavior)
+#     must immediately emit `: keepalive` instead of buffering forever.
+upstream_done = threading.Event()
+class CommentSSEHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for _ in range(10):
+            if upstream_done.is_set():
+                break
+            chunk = b":\n"
+            try:
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.flush()
+            except OSError:
+                break
+            upstream_done.wait(timeout=0.1)
+
+up_srv = HTTPServer(("127.0.0.1", 0), CommentSSEHandler)
+up_port = up_srv.server_address[1]
+threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    px_port = s.getsockname()[1]
+
+env = os.environ.copy()
+env["HS_SIGNAL_MODE"] = "note-to-self"
+env["HS_SSE_KEEPALIVE_SECS"] = "60"  # long timeout so only standalone comment forwarding can pass
+env["HS_ALLOWED_CLIENT_IP"] = "127.0.0.1"
+proc = subprocess.Popen(
+    [sys.executable, "-I", str(root / "base/bin/signal-proxy"), "127.0.0.1", str(px_port), "127.0.0.1", str(up_port)],
+    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+conn = None
+try:
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", px_port, timeout=2.0)
+            conn.request("GET", "/api/v1/events", headers={"Accept": "text/event-stream"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            line = resp.readline(256)
+            assert line == b": keepalive\n", f"expected immediate keepalive on standalone comment, got {line!r}"
+            break
+        except (ConnectionRefusedError, OSError):
+            if conn:
+                conn.close()
+                conn = None
+            time.sleep(0.05)
+    else:
+        raise AssertionError("signal-proxy buffered standalone `:\\n` SSE comments instead of emitting keepalive")
+finally:
+    if conn:
+        conn.close()
+    upstream_done.set()
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    up_srv.shutdown()
+    up_srv.server_close()
+PY
+pass "wrangler read-only D1 SQL policy + signal-proxy standalone SSE comment passed"
+
 echo "All unit & security contract tests passed!"
