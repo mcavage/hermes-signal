@@ -40,6 +40,16 @@ def main() -> int:
     cmd = os.path.basename(sys.argv[0])
     url = os.environ.get(_norm_key("HS_CLI_SHIM_", cmd)) or f"http://{cmd}:8080/exec"
     token = os.environ.get(_norm_key("HS_CLI_TOKEN_", cmd), "").strip()
+    caller_env_names = [
+        k.strip()
+        for k in os.environ.get(_norm_key("HS_CLI_CALLER_ENV_", cmd), "").split(",")
+        if k.strip()
+    ]
+    caller_env = {
+        k: os.environ[k]
+        for k in caller_env_names
+        if k in os.environ and os.environ[k] != ""
+    }
     timeout = _parse_timeout()
 
     stdin_b64 = ""
@@ -54,11 +64,14 @@ def main() -> int:
         except OSError:
             pass
 
-    payload = json.dumps({
+    body_obj: dict = {
         "cmd": cmd,
         "argv": sys.argv[1:],
         "stdin_b64": stdin_b64,
-    }).encode("utf-8")
+    }
+    if caller_env:
+        body_obj["env"] = caller_env
+    payload = json.dumps(body_obj).encode("utf-8")
 
     headers = {"Content-Type": "application/json"}
     if token:

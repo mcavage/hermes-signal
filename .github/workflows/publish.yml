@@ -86,6 +86,11 @@ jobs:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: env.HAVE_TOKEN == 'true'
         with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.HAVE_TOKEN == 'true'
+        with:
           registry: dhi.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -201,35 +206,46 @@ jobs:
 
       - name: Build the four images (${{ matrix.arch }})
         run: |
+          buildx_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if docker buildx build "$@"; then
+                return 0
+              fi
+              [ "$attempt" -lt 3 ] || return 1
+              echo "::warning::docker buildx build failed (attempt $attempt/3); retrying after backoff..." >&2
+              sleep "$((attempt * 20))"
+            done
+          }
           labels=(--label "org.opencontainers.image.source=https://github.com/${{ github.repository }}"
                   --label "org.opencontainers.image.revision=${{ github.sha }}"
                   --label "io.github.mcavage.hermes-signal.tested-hermes=${HERMES}")
           plat="linux/${{ matrix.arch }}"
           hcache="docker.io/$NS/hermes-signal-runtime:buildcache-hermes-${{ matrix.arch }}"
           # workload: thin admin plane (<5 MB on top of sbx/shell; no 3 GB seed)
-          docker buildx build base/ --platform "$plat" "${labels[@]}" \
+          buildx_retry base/ --platform "$plat" "${labels[@]}" \
             --build-arg "BASE_IMAGE=${SBX_SHELL%:*}@${SHELL_DIGEST}" \
             --load -t workload-under-test
           # the three containers, each on its own Docker Hardened Images base (pinned by digest)
-          docker buildx build base/ -f base/Dockerfile.hermes --platform "$plat" "${labels[@]}" \
+          buildx_retry base/ -f base/Dockerfile.hermes --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_PYTHON%:*}@${PYTHON_DIGEST}" \
             --build-arg "HERMES_RELEASE=${HERMES}" \
             --build-arg "HERMES_COMMIT=${HERMES_COMMIT}" \
             --cache-from "type=registry,ref=$hcache" \
             --cache-to "type=registry,ref=$hcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
             --load -t hermes-under-test
-          docker buildx build base/ -f base/Dockerfile.browser --platform "$plat" "${labels[@]}" \
+          buildx_retry base/ -f base/Dockerfile.browser --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t browser-under-test
-          docker buildx build base/ -f base/Dockerfile.lightpanda --platform "$plat" "${labels[@]}" \
+          buildx_retry base/ -f base/Dockerfile.lightpanda --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" --load -t lightpanda-under-test
-          docker buildx build base/ -f base/Dockerfile.signal --platform "$plat" "${labels[@]}" \
+          buildx_retry base/ -f base/Dockerfile.signal --platform "$plat" "${labels[@]}" \
             --build-arg "JAVA_IMAGE=${DHI_JAVA%:*}@${JAVA_DIGEST}" \
             --build-arg "TOOLS_IMAGE=${DHI_PYTHON%:*}@${PYTHON_DIGEST}" \
             --load -t signal-under-test
-          docker buildx build . -f examples/sidecars/wrangler/Dockerfile --platform "$plat" "${labels[@]}" \
+          buildx_retry . -f examples/sidecars/wrangler/Dockerfile --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_NODE%:*}@${NODE_DIGEST}" \
             --load -t wrangler-under-test
-          docker buildx build . -f examples/sidecars/gog/Dockerfile --platform "$plat" "${labels[@]}" \
+          buildx_retry . -f examples/sidecars/gog/Dockerfile --platform "$plat" "${labels[@]}" \
             --build-arg "BASE=${DHI_DEBIAN%:*}@${DEBIAN_DIGEST}" \
             --load -t gog-under-test
 

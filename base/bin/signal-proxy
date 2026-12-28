@@ -27,7 +27,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import select
+import queue
 import signal
 import socket
 import sys
@@ -41,6 +41,7 @@ UPSTREAM_PORT = int(sys.argv[4]) if len(sys.argv) > 4 else 8081
 MODE = os.environ.get("HS_SIGNAL_MODE", "note-to-self").strip().lower()
 DATA_DIR = os.environ.get("HS_SIGNAL_DATA", "/data/signal-cli")
 ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
+SSE_KEEPALIVE_SECS = max(0.1, float(os.environ.get("HS_SSE_KEEPALIVE_SECS", "45.0")))
 
 MAX_RPC_BODY = 2 * 1024 * 1024       # 2 MiB max incoming RPC request
 MAX_UPSTREAM_BODY = 16 * 1024 * 1024 # 16 MiB max aggregate response per HTTP call
@@ -258,9 +259,14 @@ def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -
         return _wrap({"account": account_id}), True, ""
 
     if method == "getContact":
-        if not _is_self(params.get("recipient"), self_num, self_uuid):
+        target = params.get("recipient")
+        key = "recipient"
+        if target is None and "contactAddress" in params:
+            target = params.get("contactAddress")
+            key = "contactAddress"
+        if not _is_self(target, self_num, self_uuid):
             return None, False, "blocked by note-to-self mode"
-        return _wrap({"account": account_id, "recipient": account_id}), False, ""
+        return _wrap({"account": account_id, key: account_id}), False, ""
 
     if method == "getAttachment":
         aid = params.get("id")
@@ -329,7 +335,10 @@ def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -
         if method == "sendReaction":
             emoji = params.get("emoji")
             ts = params.get("targetTimestamp")
-            if not isinstance(emoji, str) or not emoji:
+            remove = params.get("remove")
+            if remove is not None and not isinstance(remove, bool):
+                return None, False, "remove must be boolean"
+            if not isinstance(emoji, str) or (not emoji and remove is not True):
                 return None, False, "emoji required"
             if not isinstance(ts, int) or isinstance(ts, bool):
                 return None, False, "targetTimestamp must be integer"
@@ -340,10 +349,8 @@ def build_safe_rpc(req: dict, self_num: str, self_uuid: str, mode: str = MODE) -
                 "targetTimestamp": ts,
                 "emoji": emoji,
             }
-            if "remove" in params and params["remove"] is not None:
-                if not isinstance(params["remove"], bool):
-                    return None, False, "remove must be boolean"
-                rebuilt["remove"] = params["remove"]
+            if remove is not None:
+                rebuilt["remove"] = remove
             return _wrap(rebuilt), False, ""
 
         if method == "remoteDelete":
@@ -443,6 +450,8 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             return
         headers_sent = False
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=None)
+        stop_reader = threading.Event()
+        reader_thread = None
         try:
             conn.request("GET", "/api/v1/events", headers={"Accept": "text/event-stream"})
             resp = conn.getresponse()
@@ -454,25 +463,43 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             headers_sent = True
 
-            def _readline_with_keepalive() -> bytes:
-                """Read one SSE line from upstream, emitting SSE comment keepalives every 45s
-                so clients do not log false idle-timeout warnings during quiet periods."""
-                raw_fp = getattr(resp.fp, "raw", None)
-                sock = getattr(raw_fp, "_sock", None) if raw_fp is not None else None
-                while True:
-                    has_buffered = False
-                    if hasattr(resp.fp, "peek"):
+            line_q: queue.Queue[bytes] = queue.Queue(maxsize=64)
+
+            def _upstream_reader() -> None:
+                try:
+                    while not stop_reader.is_set():
+                        ln = resp.readline(65536)
+                        if not ln:
+                            break
+                        while not stop_reader.is_set():
+                            try:
+                                line_q.put(ln, timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+                except Exception:
+                    pass
+                finally:
+                    while True:
                         try:
-                            has_buffered = bool(resp.fp.peek(1))
-                        except Exception:
-                            has_buffered = True
-                    if sock is not None and not has_buffered:
-                        rlist, _, _ = select.select([sock], [], [], 45.0)
-                        if not rlist:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
-                            continue
-                    return resp.readline(65536)
+                            line_q.put(b"", timeout=0.2)
+                            break
+                        except queue.Full:
+                            if stop_reader.is_set():
+                                break
+
+            reader_thread = threading.Thread(target=_upstream_reader, daemon=True)
+            reader_thread.start()
+
+            def _readline_with_keepalive() -> bytes:
+                """Read one SSE line from upstream, emitting SSE comment keepalives
+                every SSE_KEEPALIVE_SECS (45s) so clients stay quiet during idle periods."""
+                while True:
+                    try:
+                        return line_q.get(timeout=SSE_KEEPALIVE_SECS)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
 
             if MODE == "all":
                 while True:
@@ -535,7 +562,15 @@ class SignalProxyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
         finally:
+            stop_reader.set()
+            try:
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             conn.close()
+            if reader_thread is not None:
+                reader_thread.join(timeout=2.0)
             _sse_sem.release()
 
     def _call_upstream_rpc(self, payload_obj, max_bytes: int = MAX_UPSTREAM_BODY) -> tuple[int, object, int]:

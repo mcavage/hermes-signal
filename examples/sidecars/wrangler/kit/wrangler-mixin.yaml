@@ -16,7 +16,7 @@ description: >-
   (hs-wrangler) with a strict read-only subcommand allowlist so Cloudflare
   credentials stay out of hs-hermes while Hermes can inspect Workers
   deployments, versions, bindings, and live tail logs.
-version: "1.0.0"
+version: "1.1.0"
 licenses: [MIT]
 
 integrates: [hermes-signal]
@@ -56,13 +56,15 @@ capabilities:
             HEALTH_PATH=/healthz
             CLI_SHIM=wrangler
             ENV=CLI_TIMEOUT_SECS=90
-            ENV=CLI_ALLOW_SUBCOMMANDS=whoami,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,hyperdrive list,secret list
+            ENV=CLI_ALLOW_SUBCOMMANDS=whoami,--version,-v,--help,-h,deployments list,deployments view,deployments status,versions list,versions view,tail,d1 list,d1 info,kv namespace list,kv key list,kv key get,r2 bucket list,r2 bucket info,pages project list,pages deployment list,pages deployment tail,queues list,vectorize list,vectorize get,hyperdrive list,hyperdrive get,workflows list,workflows describe,workflows instances list,workflows instances describe,secret list
             ENV=CLI_DENY_SUBCOMMANDS=login,logout,deploy,delete,publish,rollback,init,dev,setup,types,cert,put,create,bulk,execute
-            ENV=CLI_DENY_FLAGS=-c,--config,--cwd,--env-file,--inspector-port
+            ENV=CLI_DENY_FLAGS=-c,--config,--cwd,--env-file,--inspector-port,--install-skills,--profile
+            ENV=CLI_ALLOW_CALLER_ENV=CLOUDFLARE_ACCOUNT_ID=^[a-fA-F0-9]{32}$
             ENV=WRANGLER_LOG=log
             ENV=WRANGLER_LOG_PATH=/tmp/wrangler.log
             PASS_ENV=CLOUDFLARE_API_TOKEN
             PASS_ENV=CLOUDFLARE_ACCOUNT_ID
+            HERMES_ENV=HS_CLI_CALLER_ENV_WRANGLER=CLOUDFLARE_ACCOUNT_ID
             AUTO_UPDATE=true
             EOF
             chmod 0644 /etc/hermes-signal/sidecars.d/wrangler.conf
@@ -80,14 +82,25 @@ capabilities:
 
         - The `wrangler` CLI is available on `PATH` (backed by an isolated
           sidecar container `hs-wrangler`).
+        - Start with `wrangler whoami` to see available Cloudflare accounts and
+          their 32-hex Account IDs.
+        - When multiple accounts are present on the token, select one per
+          command with `CLOUDFLARE_ACCOUNT_ID=<account_id> wrangler ...` (the
+          bridge validates and forwards `CLOUDFLARE_ACCOUNT_ID` cleanly).
         - Only read-only inspection commands are allowed over the bridge:
           `wrangler whoami`, `wrangler deployments list --name <worker>`,
           `wrangler deployments view <id> --name <worker>`,
           `wrangler versions list --name <worker>`,
           `wrangler versions view <id> --name <worker>`,
           `wrangler tail <worker> --format json`, `wrangler secret list --name <worker>`,
-          `wrangler d1 list`, `wrangler kv namespace list`, `wrangler r2 bucket list`,
-          `wrangler pages deployment list --project-name <project>`.
+          `wrangler d1 list`, `wrangler d1 info <db>`,
+          `wrangler kv namespace list`, `wrangler kv key list --namespace-id <id>`,
+          `wrangler kv key get --namespace-id <id> <key>`,
+          `wrangler r2 bucket list`, `wrangler r2 bucket info <bucket>`,
+          `wrangler pages project list`,
+          `wrangler pages deployment list --project-name <project>`,
+          `wrangler workflows list`, `wrangler queues list`,
+          `wrangler vectorize list`, `wrangler hyperdrive list`.
         - Cloudflare credentials live inside `hs-wrangler` and are unreachable
           from here; mutating commands (`deploy`, `delete`, `rollback`,
           `secret put`, `login`, `logout`) are blocked at the bridge.

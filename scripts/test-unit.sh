@@ -581,4 +581,207 @@ grep -q '\*\.amazonaws\.com:443' <<<"$sc_dry" || fail "rotator missing template 
 grep -q 'raw\.githubusercontent\.com/mcavage/hermes-signal/main/scripts/rotate-cloud-sandbox\.sh' <<<"$sc_dry" || fail "rotator default SCRIPT_REF should track main"
 pass "cloud setup & rotator mixin unwrapping + dynamic registry allowlist passed"
 
+echo "== 7. Signal-proxy remove_reaction, getContact contactAddress, and live SSE keepalive =="
+python3 - "$ROOT" <<'PY'
+import http.client
+import importlib.machinery
+import importlib.util
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+root = Path(sys.argv[1])
+loader = importlib.machinery.SourceFileLoader("signal_proxy_t7", str(root / "base/bin/signal-proxy"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sp = importlib.util.module_from_spec(spec)
+loader.exec_module(sp)
+
+self_num, self_uuid = "+15551234567", "11111111-2222-3333-4444-555555555555"
+
+# 7a. sendReaction removal with empty emoji + remove=True must pass
+rebuilt, _, err = sp.build_safe_rpc({
+    "jsonrpc": "2.0", "id": 1, "method": "sendReaction",
+    "params": {"account": self_num, "recipient": [self_num], "targetAuthor": self_num,
+               "targetTimestamp": 1234567890, "emoji": "", "remove": True},
+}, self_num, self_uuid, mode="note-to-self")
+assert rebuilt is not None and err == "", f"remove reaction should pass: {err}"
+assert rebuilt["params"]["emoji"] == "" and rebuilt["params"]["remove"] is True
+
+# 7b. sendReaction with empty emoji without remove=True must fail
+rebuilt2, _, err2 = sp.build_safe_rpc({
+    "jsonrpc": "2.0", "id": 2, "method": "sendReaction",
+    "params": {"account": self_num, "recipient": [self_num], "targetAuthor": self_num,
+               "targetTimestamp": 1234567890, "emoji": ""},
+}, self_num, self_uuid, mode="note-to-self")
+assert rebuilt2 is None and "emoji" in err2, f"empty emoji without remove should fail: {rebuilt2} {err2}"
+
+# 7c. getContact accepts contactAddress for self and rejects non-self
+rc_ok, _, err_ok = sp.build_safe_rpc({
+    "jsonrpc": "2.0", "id": 3, "method": "getContact",
+    "params": {"account": self_num, "contactAddress": self_num},
+}, self_num, self_uuid, mode="note-to-self")
+assert rc_ok is not None and rc_ok["params"]["contactAddress"] == self_num, f"getContact contactAddress failed: {err_ok}"
+rc_bad, _, _ = sp.build_safe_rpc({
+    "jsonrpc": "2.0", "id": 4, "method": "getContact",
+    "params": {"account": self_num, "contactAddress": "+15559999999"},
+}, self_num, self_uuid, mode="note-to-self")
+assert rc_bad is None, "getContact off-thread contactAddress must be blocked"
+
+# 7d. Live SSE keepalive test on an idle chunked upstream (regression test for peek() deadlock)
+upstream_done = threading.Event()
+class IdleSSEHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.flush()
+        upstream_done.wait(timeout=5.0)
+
+up_srv = HTTPServer(("127.0.0.1", 0), IdleSSEHandler)
+up_port = up_srv.server_address[1]
+t_up = threading.Thread(target=up_srv.serve_forever, daemon=True)
+t_up.start()
+
+# Pick an ephemeral port for signal-proxy
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    px_port = s.getsockname()[1]
+
+env = os.environ.copy()
+env["HS_SIGNAL_MODE"] = "note-to-self"
+env["HS_SSE_KEEPALIVE_SECS"] = "0.2"
+env["HS_ALLOWED_CLIENT_IP"] = "127.0.0.1"
+proc = subprocess.Popen(
+    [sys.executable, "-I", str(root / "base/bin/signal-proxy"), "127.0.0.1", str(px_port), "127.0.0.1", str(up_port)],
+    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+try:
+    deadline = time.time() + 5.0
+    conn = None
+    while time.time() < deadline:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", px_port, timeout=2.0)
+            conn.request("GET", "/api/v1/events", headers={"Accept": "text/event-stream"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            line = resp.readline(256)
+            assert line == b": keepalive\n", f"expected keepalive comment, got {line!r}"
+            break
+        except (ConnectionRefusedError, OSError):
+            if conn:
+                conn.close()
+                conn = None
+            time.sleep(0.05)
+    else:
+        raise AssertionError("signal-proxy did not emit SSE keepalive before timeout")
+finally:
+    if conn:
+        conn.close()
+    upstream_done.set()
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    up_srv.shutdown()
+    up_srv.server_close()
+PY
+pass "signal-proxy remove_reaction, getContact contactAddress, and live SSE keepalive passed"
+
+echo "== 8. CLI bridge validated caller env passthrough =="
+python3 - "$ROOT" <<'PY'
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+root = Path(sys.argv[1])
+bridge = root / "examples/sidecars/cli-bridge/cli-bridge-server.py"
+shim = root / "base/bin/hs-cli-shim"
+
+# 8a. Bridge must refuse forbidden vars in CLI_ALLOW_CALLER_ENV
+bad = subprocess.run(
+    [sys.executable, "-I", str(bridge)],
+    env={**os.environ, "CLI_BIN": "/usr/bin/env", "CLI_ALLOW_CALLER_ENV": "NODE_OPTIONS=.*"},
+    capture_output=True, text=True, timeout=5,
+)
+assert bad.returncode != 0, "bridge must reject forbidden caller env var NODE_OPTIONS"
+
+# 8b. Live bridge + shim test with regex-validated CLOUDFLARE_ACCOUNT_ID
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+
+env = os.environ.copy()
+env.update({
+    "CLI_BIN": "/usr/bin/env",
+    "CLI_PORT": str(port),
+    "CLI_ALLOW_CALLER_ENV": "CLOUDFLARE_ACCOUNT_ID=^[a-fA-F0-9]{32}$",
+    "HS_ALLOWED_CLIENT_IP": "127.0.0.1",
+    "HS_BRIDGE_TOKEN": "tok-env-test",
+})
+proc = subprocess.Popen([sys.executable, "-I", str(bridge)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    url = f"http://127.0.0.1:{port}/healthz"
+    for _ in range(50):
+        try:
+            with urllib.request.urlopen(url, timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        raise AssertionError("cli-bridge did not start")
+
+    acct = "c6e2a7b5499ec794272783240727d65b"
+    shim_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HS_CLI_SHIM_HS_CLI_SHIM": f"http://127.0.0.1:{port}/exec",
+        "HS_CLI_TOKEN_HS_CLI_SHIM": "tok-env-test",
+        "HS_CLI_CALLER_ENV_HS_CLI_SHIM": "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID": acct,
+    }
+    res = subprocess.run([sys.executable, "-I", str(shim)], env=shim_env, capture_output=True, text=True, timeout=5)
+    assert res.returncode == 0, f"shim valid env failed: {res.returncode} {res.stderr}"
+    assert f"CLOUDFLARE_ACCOUNT_ID={acct}" in res.stdout, f"account id not forwarded: {res.stdout}"
+
+    # Invalid format -> HTTP 400
+    bad_fmt = dict(shim_env, CLOUDFLARE_ACCOUNT_ID="not-a-32-hex-id")
+    res_bad = subprocess.run([sys.executable, "-I", str(shim)], env=bad_fmt, capture_output=True, text=True, timeout=5)
+    assert res_bad.returncode != 0 and "HTTP 400" in res_bad.stderr, f"expected 400: {res_bad.stderr}"
+
+    # Non-allowlisted env var -> HTTP 403
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/exec",
+        data=json.dumps({"argv": [], "env": {"CLOUDFLARE_API_TOKEN": "evil"}}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer tok-env-test"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("expected HTTP 403 for unlisted env var")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 403, f"expected 403, got {exc.code}"
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+PY
+pass "CLI bridge validated caller env passthrough passed"
+
 echo "All unit & security contract tests passed!"

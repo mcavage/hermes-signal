@@ -57,5 +57,6 @@ ENV CLI_BIN=/usr/local/bin/gog \
     GOG_KEYRING_BACKEND=file \
     DBUS_SESSION_BUS_ADDRESS=disabled:
 
+WORKDIR /tmp
 USER 1002:1002
 ENTRYPOINT ["/opt/cli-bridge/entrypoint.sh"]

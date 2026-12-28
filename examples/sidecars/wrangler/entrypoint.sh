@@ -16,6 +16,7 @@ export WRANGLER_LOG="${WRANGLER_LOG:-log}"
 export WRANGLER_LOG_PATH="${WRANGLER_LOG_PATH:-/tmp/wrangler.log}"
 
 mkdir -p "$XDG_CONFIG_HOME" 2>/dev/null || true
+cd /tmp
 
 if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] && [ -s /data/.token ]; then
   CLOUDFLARE_API_TOKEN="$(tr -d '\r\n' < /data/.token)"

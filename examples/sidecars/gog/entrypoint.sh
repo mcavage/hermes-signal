@@ -8,6 +8,7 @@ export GOG_HOME="/data"
 export GOG_KEYRING_BACKEND="${GOG_KEYRING_BACKEND:-file}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-disabled:}"
 mkdir -p "$XDG_CONFIG_HOME" 2>/dev/null || true
+cd /tmp
 
 pw_file="$GOG_HOME/.keyring-password"
 if [ -z "${GOG_KEYRING_PASSWORD:-}" ]; then

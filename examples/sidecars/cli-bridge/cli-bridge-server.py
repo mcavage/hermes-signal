@@ -14,6 +14,9 @@ Environment variables:
   CLI_ALLOW_SUBCOMMANDS Optional comma-separated allowlist of leading subcommand prefixes
                         (single words like "whoami" or multi-word prefixes like "deployments list")
   CLI_DENY_FLAGS        Optional comma-separated flags to block (e.g. "-c,--config")
+  CLI_ALLOW_CALLER_ENV  Optional comma-separated NAME=REGEX allowlist of non-secret
+                        caller env vars permitted in POST /exec {"env": {...}}
+                        (e.g. "CLOUDFLARE_ACCOUNT_ID=^[a-fA-F0-9]{32}$")
   CLI_POLICY_HOOK       Optional absolute path to a Python module defining
                         pre_exec(argv) -> str | None and/or
                         post_exec(argv, rc, stdout, stderr) -> None
@@ -28,6 +31,7 @@ import hmac
 import importlib.util
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -58,6 +62,39 @@ DENY_FLAGS = {
 ALLOWED_CLIENT_IP = os.environ.get("HS_ALLOWED_CLIENT_IP", "").strip()
 BRIDGE_TOKEN = os.environ.get("HS_BRIDGE_TOKEN", "").strip()
 POLICY_HOOK_PATH = os.environ.get("CLI_POLICY_HOOK", "").strip()
+
+_FORBIDDEN_CALLER_ENV_EXACT = frozenset({
+    "PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "CLOUDFLARE_API_TOKEN", "GOG_KEYRING_PASSWORD", "GOG_HOME",
+})
+_FORBIDDEN_CALLER_ENV_PREFIXES = ("PYTHON", "HS_", "CLI_", "WRANGLER_LOG")
+
+
+def _parse_allow_caller_env(raw: str) -> dict[str, re.Pattern[str]]:
+    rules: dict[str, re.Pattern[str]] = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise RuntimeError(f"CLI_ALLOW_CALLER_ENV entry must be NAME=REGEX: {entry!r}")
+        name, pattern = entry.split("=", 1)
+        name = name.strip()
+        pattern = pattern.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise RuntimeError(f"CLI_ALLOW_CALLER_ENV invalid env name: {name!r}")
+        if name in _FORBIDDEN_CALLER_ENV_EXACT or name.upper().startswith(_FORBIDDEN_CALLER_ENV_PREFIXES):
+            raise RuntimeError(f"CLI_ALLOW_CALLER_ENV forbids overriding sensitive var: {name!r}")
+        if not pattern:
+            raise RuntimeError(f"CLI_ALLOW_CALLER_ENV requires non-empty regex for {name!r}")
+        rules[name] = re.compile(pattern)
+    return rules
+
+
+ALLOW_CALLER_ENV = _parse_allow_caller_env(os.environ.get("CLI_ALLOW_CALLER_ENV", ""))
 
 _exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT)
 _policy_hook = None
@@ -162,7 +199,29 @@ def _drain_bounded(stream, limit: int) -> tuple[bytes, bool]:
     return bytes(buf), truncated
 
 
-def _run_bounded(argv: list[str], stdin_bytes: bytes) -> tuple[int, bytes, bytes]:
+def _validate_caller_env(raw_env) -> tuple[dict[str, str], tuple[int, str] | None]:
+    if raw_env is None:
+        return {}, None
+    if not isinstance(raw_env, dict) or len(raw_env) > 16:
+        return {}, (400, "env must be an object with <= 16 entries")
+    validated: dict[str, str] = {}
+    for k, v in raw_env.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return {}, (400, "env keys and values must be strings")
+        pat = ALLOW_CALLER_ENV.get(k)
+        if pat is None:
+            return {}, (403, f"env var '{k}' is not in CLI_ALLOW_CALLER_ENV")
+        if len(v) > 256 or not pat.fullmatch(v):
+            return {}, (400, f"env var '{k}' failed validation")
+        validated[k] = v
+    return validated, None
+
+
+def _run_bounded(argv: list[str], stdin_bytes: bytes, extra_env: dict[str, str] | None = None) -> tuple[int, bytes, bytes]:
+    run_env = None
+    if extra_env:
+        run_env = os.environ.copy()
+        run_env.update(extra_env)
     proc = subprocess.Popen(
         [CLI_BIN, *argv],
         stdin=subprocess.PIPE,
@@ -170,6 +229,7 @@ def _run_bounded(argv: list[str], stdin_bytes: bytes) -> tuple[int, bytes, bytes
         stderr=subprocess.PIPE,
         shell=False,
         start_new_session=True,
+        env=run_env,
     )
     out_box: list[tuple[bytes, bool]] = [(b"", False)]
     err_box: list[tuple[bytes, bool]] = [(b"", False)]
@@ -317,8 +377,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 stdin_b64 = req.get("stdin_b64") or ""
                 stdin_bytes = base64.b64decode(stdin_b64, validate=True) if stdin_b64 else b""
+                caller_env, env_err = _validate_caller_env(req.get("env"))
             except Exception as exc:
                 self._send_json(400, {"error": f"bad request: {exc}"})
+                return
+
+            if env_err is not None:
+                self._send_json(env_err[0], {"error": env_err[1]})
                 return
 
             denied = _check_policy(argv)
@@ -329,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self.connection.settimeout(TIMEOUT + 15)
-            rc, stdout, stderr = _run_bounded(argv, stdin_bytes)
+            rc, stdout, stderr = _run_bounded(argv, stdin_bytes, caller_env)
             if _policy_hook is not None and hasattr(_policy_hook, "post_exec"):
                 try:
                     _policy_hook.post_exec(argv, rc, stdout, stderr)
