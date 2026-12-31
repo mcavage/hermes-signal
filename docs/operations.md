@@ -94,7 +94,7 @@ printf '%s' "$VERCEL_AI_GATEWAY_KEY" | sbx --cloud secret set-custom \
 Then recreate (or rotate) the sandbox so the proxy injects the `sbx-cs-*` placeholder into `hs-hermes`, and switch the default with one command (or interactively via `hermes model` / `/model` on Signal):
 
 ```bash
-sbx --cloud exec hermes-signal hermes-signal model vercel                       # default: moonshotai/kimi-k2.6
+sbx --cloud exec hermes-signal hermes-signal model vercel                       # default: deepseek/deepseek-v4.1-flash-1214
 sbx --cloud exec hermes-signal hermes-signal model vercel anthropic/claude-sonnet-4.6
 sbx --cloud exec hermes-signal hermes-signal model docker                       # switch back to Docker AI Models
 ```

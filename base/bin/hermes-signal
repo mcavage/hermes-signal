@@ -715,7 +715,7 @@ cmd_model() {
         || die "AI_GATEWAY_API_KEY is not present in hs-hermes (store custom secret vercel-ai-gw for ai-gateway.vercel.sh and recreate/rotate the sandbox)"
       norm_prov="ai-gateway"
       base_url="https://ai-gateway.vercel.sh/v1"
-      model_id="${model_id:-moonshotai/kimi-k2.6}"
+      model_id="${model_id:-deepseek/deepseek-v4.1-flash-1214}"
       ;;
     docker|docker-managed|custom:docker-managed)
       norm_prov="custom:docker-managed"
