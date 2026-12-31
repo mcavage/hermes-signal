@@ -341,7 +341,7 @@ create_sidecar() {
 # leak real host API keys into hs-hermes accidentally).
 is_proxy_placeholder() {
   case "${1:-}" in
-    proxy-managed|gho_sbxproxy*|sbx_proxy*|sbx-proxy*) return 0 ;;
+    proxy-managed|gho_sbxproxy*|sbx_proxy*|sbx-proxy*|sbx-cs-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -393,7 +393,8 @@ create_hermes() {
     MCP_GATEWAY_URL MCP_SENTINEL_TOKEN_NAME)
   # Forward sbx proxy credential placeholders (only placeholder values, never raw keys).
   for v in GH_TOKEN GITHUB_TOKEN DOCKER_INFERENCE_TOKEN \
-           OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_GENERATIVE_AI_API_KEY; do
+           OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_GENERATIVE_AI_API_KEY \
+           AI_GATEWAY_API_KEY; do
     if [ -n "${!v:-}" ] && is_proxy_placeholder "${!v}"; then
       extra+=(-e "$v")
     fi

@@ -79,6 +79,28 @@ Run from the sandbox admin shell (`sbx exec -it <name> bash` or `sbx --cloud exe
 
 Models come from **Docker AI Models** via the bundled `docker/inference` mixin (`provider: custom:docker-managed`, billed to your `sbx login` account through the host credential proxy). Zero provider API keys live inside the sandbox.
 
+### Vercel AI Gateway / Token Pass (proxy-injected, zero keys on disk)
+
+`ai-gateway.vercel.sh:443` and `AI_GATEWAY_API_KEY` are pre-wired in the kit's network policy and proxy-placeholder allowlist. Store your Vercel AI Gateway key as a Docker Cloud custom secret:
+
+```bash
+printf '%s' "$VERCEL_AI_GATEWAY_KEY" | sbx --cloud secret set-custom \
+  --name vercel-ai-gw \
+  --host ai-gateway.vercel.sh \
+  --env AI_GATEWAY_API_KEY \
+  --value-stdin
+```
+
+Then recreate (or rotate) the sandbox so the proxy injects the `sbx-cs-*` placeholder into `hs-hermes`, and switch the default with one command (or interactively via `hermes model` / `/model` on Signal):
+
+```bash
+sbx --cloud exec hermes-signal hermes-signal model vercel                       # default: moonshotai/kimi-k2.6
+sbx --cloud exec hermes-signal hermes-signal model vercel anthropic/claude-sonnet-4.6
+sbx --cloud exec hermes-signal hermes-signal model docker                       # switch back to Docker AI Models
+```
+
+Your selected `model` provider is preserved across reboots and nightly rotations while `providers.docker-managed` remains available as a fallback.
+
 To switch models or use a different provider, run `hermes model` inside the container (any key you enter is stored in `~/.hermes/.env`; add any extra provider hosts to the network policy). Hermes's first-run telemetry prompt is answered **off** automatically (`hermes setup telemetry` changes it).
 
 ## Skills

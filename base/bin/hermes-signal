@@ -6,6 +6,7 @@
 #
 #   hermes-signal link +15551234567 [device-name]   link as a secondary device (QR)
 #   hermes-signal allow +1555...[,+1555...]          set SIGNAL_ALLOWED_USERS
+#   hermes-signal model [vercel|docker] [model-id]   show or switch default model provider (persists across rotations)
 #   hermes-signal status                             service health & cgroup memory
 #   hermes-signal doctor                             end-to-end checks, incl. the lockdown
 #   hermes-signal logs [signal|gateway|browser|bootstrap|autoupdate|<sidecar>]
@@ -244,6 +245,12 @@ cmd_doctor() {
   if [ -n "${GH_TOKEN:-}" ]; then
     run_check "proxy GitHub token forwarded to hs-hermes" "hermes-containers up (recreate container to pass GH_TOKEN)" \
       docker exec "$HS_HERMES_CTR" sh -c '[ -n "${GH_TOKEN:-}" ]'
+  fi
+  if [ -n "${AI_GATEWAY_API_KEY:-}" ]; then
+    run_check "proxy Vercel AI Gateway key forwarded to hs-hermes" "hermes-containers up (recreate container to pass AI_GATEWAY_API_KEY)" \
+      docker exec "$HS_HERMES_CTR" sh -c '[ -n "${AI_GATEWAY_API_KEY:-}" ]'
+    run_check "Vercel AI Gateway reachable through the proxy" "check kit network policy (ai-gateway.vercel.sh:443) and vercel-ai-gw secret" \
+      docker exec "$HS_HERMES_CTR" sh -c 'curl -fsS -o /dev/null --max-time 10 -H "Authorization: Bearer $AI_GATEWAY_API_KEY" https://ai-gateway.vercel.sh/v1/models'
   fi
   if [ -n "${MCP_GATEWAY_URL:-}" ]; then
     run_check "MCP gateway forwarded to hs-hermes" "hermes-containers up (recreate container to pass MCP_GATEWAY_URL)" \
@@ -687,6 +694,89 @@ cmd_sidecar() {
   esac
 }
 
+cmd_model() {
+  local prov="${1:-}" model_id="${2:-}"
+  ensure_services
+  if [ -z "$prov" ]; then
+    echo "Current model config:"
+    docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" config get model 2>/dev/null | sed 's/^/  /'
+    if docker exec "$HS_HERMES_CTR" sh -c '[ -n "${AI_GATEWAY_API_KEY:-}" ]' 2>/dev/null; then
+      echo "Vercel AI Gateway: available (AI_GATEWAY_API_KEY proxy placeholder present)"
+    else
+      echo "Vercel AI Gateway: not configured in this sandbox (create secret vercel-ai-gw and recreate)"
+    fi
+    return 0
+  fi
+
+  local norm_prov base_url ctx=""
+  case "$prov" in
+    vercel|ai-gateway|vercel-ai-gateway)
+      docker exec "$HS_HERMES_CTR" sh -c '[ -n "${AI_GATEWAY_API_KEY:-}" ]' 2>/dev/null \
+        || die "AI_GATEWAY_API_KEY is not present in hs-hermes (store custom secret vercel-ai-gw for ai-gateway.vercel.sh and recreate/rotate the sandbox)"
+      norm_prov="ai-gateway"
+      base_url="https://ai-gateway.vercel.sh/v1"
+      model_id="${model_id:-moonshotai/kimi-k2.6}"
+      ;;
+    docker|docker-managed|custom:docker-managed)
+      norm_prov="custom:docker-managed"
+      base_url="https://inference.docker.com/v1"
+      model_id="${model_id:-deepseek-ai/deepseek-v4.1-flash-1017}"
+      ctx="1048576"
+      ;;
+    *)
+      die "usage: hermes-signal model [vercel [model-id] | docker [model-id]]"
+      ;;
+  esac
+
+  docker exec -i "$HS_HERMES_CTR" /opt/hermes-agent/.venv/bin/python -I -B - "$HERMES_HOME/config.yaml" "$norm_prov" "$model_id" "$base_url" "$ctx" <<'PY' \
+    || die "failed to update $HERMES_HOME/config.yaml"
+import os, sys, tempfile
+from pathlib import Path
+from ruamel.yaml import YAML
+
+cfg_path = Path(sys.argv[1])
+prov, model_id, base_url, ctx = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+yaml = YAML()
+yaml.preserve_quotes = True
+data = {}
+if cfg_path.is_file() and not cfg_path.is_symlink():
+    loaded = yaml.load(cfg_path.read_text(encoding="utf-8"))
+    if isinstance(loaded, dict):
+        data = loaded
+
+model = data.get("model")
+if not isinstance(model, dict):
+    model = {}
+model["provider"] = prov
+model["default"] = model_id
+model["base_url"] = base_url
+model["api_mode"] = "chat_completions"
+if ctx:
+    model["context_length"] = int(ctx)
+else:
+    model.pop("context_length", None)
+data["model"] = model
+
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=cfg_path.parent, prefix=".config.yaml.tmp.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        yaml.dump(data, fh)
+    os.replace(tmp, cfg_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+
+  gwctl restart hermes-gateway >/dev/null 2>&1 || die "updated config.yaml, but failed to restart hermes-gateway"
+  persist_vol_mounted && cmd_save --quiet || true
+  echo "Default model set to $model_id (provider: $norm_prov; gateway restarted)"
+}
+
 cmd_reset() {
   read -r -p "Forget the local Signal link? (remove the device from the phone's Linked devices too) [y/N] " a
   [ "$a" = y ] || exit 1
@@ -700,6 +790,7 @@ cmd_reset() {
 case "${1:-}" in
   link)       shift; cmd_link "$@" ;;
   allow)      shift; cmd_allow "$@" ;;
+  model)      shift; cmd_model "$@" ;;
   status)     cmd_status ;;
   doctor)     cmd_doctor ;;
   logs)       shift; cmd_logs "$@" ;;
@@ -711,5 +802,5 @@ case "${1:-}" in
   restore)    shift; cmd_restore "$@" ;;
   save)       shift; cmd_save "$@" ;;
   reset)      cmd_reset ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

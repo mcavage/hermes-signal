@@ -129,10 +129,11 @@ capabilities:
           - release-assets.githubusercontent.com:443
           - pypi.org:443
           - files.pythonhosted.org:443
-          # Nous / model catalog
+          # Nous / model catalog / gateways
           - inference-api.nousresearch.com:443
           - portal.nousresearch.com:443
           - models.dev:443
+          - ai-gateway.vercel.sh:443
           # Signal (signal-cli LiveConfig + libsignal-net): chat, grpc.chat,
           # storage, cdn/cdn2/cdn3, cdsi, svr2, svrb, bts. Signal pins its own
           # CA; the sandbox proxy tunnels these without interception.
@@ -190,7 +191,7 @@ capabilities:
           # Proxy and credential placeholder vars are listed explicitly: hook env
           # is deny-by-default and the containers get their egress/auth settings
           # from here.
-          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_NOTIFY_ROOT_UPDATE, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE, MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
+          env: [HOME, HERMES_HOME, HERMES_KIT_AUTOUPDATE, HERMES_KIT_AUTOUPDATE_TIME, HERMES_KIT_AUTOUPDATE_TZ, HERMES_KIT_NOTIFY_ROOT_UPDATE, HERMES_KIT_BROWSER, HERMES_KIT_SIGNAL_MODE, HERMES_KIT_SKILLS_REPO, HERMES_KIT_SKILLS_REF, WORKSPACE_DIR, NODE_USE_ENV_PROXY, SSL_CERT_FILE, REQUESTS_CA_BUNDLE, HTTPS_PROXY, HTTP_PROXY, NO_PROXY, https_proxy, http_proxy, no_proxy, JAVA_TOOL_OPTIONS, GH_TOKEN, GITHUB_TOKEN, DOCKER_INFERENCE_TOKEN, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, AI_GATEWAY_API_KEY, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SBX_CRED_ANTHROPIC_MODE, SBX_CRED_DOCKER_MODE, SBX_CRED_GOOGLE_MODE, SBX_CRED_OPENAI_MODE, SBX_CRED_GITHUB_MODE, MCP_GATEWAY_URL, MCP_SENTINEL_TOKEN_NAME]
           description: Start the signal, Hermes, and optional browser containers
 
   - type: com.docker.sandbox/agent-context@1
@@ -243,12 +244,16 @@ capabilities:
         - Linking Signal, the allowlist and diagnostics (`hermes-signal ...`) are
           done by the human from the sandbox's admin shell, not from here.
         - **Models & proxy credentials:** Models come from Docker AI Models
-          (`docker/inference`), and the host egress proxy injects auth for
-          configured services (for example, `GH_TOKEN`/`GITHUB_TOKEN` holds a
-          proxy placeholder swapped at egress, so `gh` and `api.github.com`
-          work without real keys on disk). Always check `GH_TOKEN` / `gh auth
-          status` or test `https://api.github.com/user` before starting an
-          interactive login flow. Don't ask for or create provider API keys.
+          (`docker/inference`) by default, and Vercel AI Gateway (`ai-gateway`,
+          via `AI_GATEWAY_API_KEY`) also works through the host egress proxy
+          when configured as a custom `sbx` secret — switch anytime with
+          `hermes model` or `/model`. The host egress proxy injects auth for
+          configured services (for example, `GH_TOKEN`/`GITHUB_TOKEN` and
+          `AI_GATEWAY_API_KEY` hold proxy placeholders swapped at egress, so
+          `gh`, `api.github.com`, and `ai-gateway.vercel.sh` work without real
+          keys on disk). Always check `GH_TOKEN` / `gh auth status` or test
+          `https://api.github.com/user` before starting an interactive login
+          flow. Don't ask for or create provider API keys.
         - Persist environment exports in `~/.hermes/.env`.
   - type: com.docker.sandbox/agent-context@2
     optional: true

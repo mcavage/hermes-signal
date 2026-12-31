@@ -535,6 +535,8 @@ MOCK
   export MCP_SENTINEL_TOKEN_NAME="proxy-managed"
   unset NO_PROXY no_proxy || true
   export GH_TOKEN="gho_sbxproxy_test_placeholder"
+  export AI_GATEWAY_API_KEY="sbx-cs-testplaceholder123"
+  export OPENAI_API_KEY="sk-real-key-must-never-forward"
   mkdir -p "$HERMES_HOME"
 
   # shellcheck disable=SC1090
@@ -552,6 +554,8 @@ MOCK
   grep -q "^/tmp:rw,noexec,nosuid,size=" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GH_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^GITHUB_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^AI_GATEWAY_API_KEY$" "$MOCK_DOCKER_ARGS" || exit 1
+  ! grep -q "^OPENAI_API_KEY$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^MCP_GATEWAY_URL$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^MCP_SENTINEL_TOKEN_NAME$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "kits-agent-context:ro$" "$MOCK_DOCKER_ARGS" || exit 1
@@ -914,5 +918,72 @@ finally:
     up_srv.server_close()
 PY
 pass "wrangler read-only D1 SQL policy + signal-proxy standalone SSE comment passed"
+
+echo "== 10. Vercel AI Gateway proxy placeholder + hermes-python model preservation =="
+grep -qE '^[[:space:]]*-[[:space:]]*ai-gateway\.vercel\.sh:443$' kit/hermes-signal.yaml \
+  || fail "kit/hermes-signal.yaml missing ai-gateway.vercel.sh:443 in runtime allowlist"
+grep -q 'AI_GATEWAY_API_KEY' kit/hermes-signal.yaml \
+  || fail "kit/hermes-signal.yaml missing AI_GATEWAY_API_KEY in startup hook env"
+bash -c '
+  eval "$(sed -n "/^is_proxy_placeholder()/,/^}/p" base/bin/hermes-containers)"
+  is_proxy_placeholder "proxy-managed" || exit 1
+  is_proxy_placeholder "gho_sbxproxy_abc" || exit 1
+  is_proxy_placeholder "sbx-cs-pezgrKsg8r0mmixx" || exit 1
+  ! is_proxy_placeholder "vck_live_real_secret_key" || exit 1
+  ! is_proxy_placeholder "sk-ant-api03-real" || exit 1
+' || fail "is_proxy_placeholder check failed"
+python3 -I -B - "$ROOT" <<'PY'
+import os, subprocess, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+wrapper = root / "base/etc/hermes-python"
+# Skip PyYAML round-trip only if host Python lacks PyYAML (CI/containers have it).
+try:
+    import yaml  # noqa: F401
+except ImportError:
+    sys.exit(0)
+
+# Extract the embedded preservation script from base/etc/hermes-python and test it
+# against a synthetic adapter script mimicking /usr/share/docker-managed/adapters/hermes.py.
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    fake_adapter = t / "hermes.py"
+    fake_adapter.write_text(
+        "import os, yaml\n"
+        "from pathlib import Path\n"
+        "p = Path(os.environ['HERMES_HOME']) / 'config.yaml'\n"
+        "cfg = yaml.safe_load(p.read_text()) if p.exists() else {}\n"
+        "cfg.setdefault('providers', {})['docker-managed'] = {'name': 'Docker Inference'}\n"
+        "cfg['model'] = {'provider': 'custom:docker-managed', 'default': 'deepseek'}\n"
+        "p.write_text(yaml.safe_dump(cfg, sort_keys=False))\n",
+        encoding="utf-8",
+    )
+    # Build a temp copy of base/etc/hermes-python matching fake_adapter's path.
+    test_wrapper = t / "hermes-python-test"
+    txt = wrapper.read_text(encoding="utf-8").replace(
+        "/usr/share/docker-managed/adapters/hermes.py", str(fake_adapter)
+    )
+    test_wrapper.write_text(txt, encoding="utf-8")
+    test_wrapper.chmod(0o755)
+
+    # Case A: fresh config -> docker/inference sets custom:docker-managed
+    h1 = t / "h1"; h1.mkdir()
+    r1 = subprocess.run([str(test_wrapper), str(fake_adapter)], env={**os.environ, "HERMES_HOME": str(h1)}, check=True)
+    c1 = yaml.safe_load((h1 / "config.yaml").read_text())
+    assert c1["model"]["provider"] == "custom:docker-managed", c1
+    assert "docker-managed" in c1["providers"], c1
+
+    # Case B: user already chose ai-gateway -> preserved while providers.docker-managed still updated
+    h2 = t / "h2"; h2.mkdir()
+    (h2 / "config.yaml").write_text(
+        yaml.safe_dump({"model": {"provider": "ai-gateway", "default": "anthropic/claude-sonnet-4.6"}})
+    )
+    subprocess.run([str(test_wrapper), str(fake_adapter)], env={**os.environ, "HERMES_HOME": str(h2)}, check=True)
+    c2 = yaml.safe_load((h2 / "config.yaml").read_text())
+    assert c2["model"] == {"provider": "ai-gateway", "default": "anthropic/claude-sonnet-4.6"}, c2
+    assert "docker-managed" in c2["providers"], c2
+PY
+pass "Vercel AI Gateway wiring & hermes-python model preservation passed"
 
 echo "All unit & security contract tests passed!"
