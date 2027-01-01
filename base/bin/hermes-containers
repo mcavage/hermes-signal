@@ -186,8 +186,9 @@ ensure_network() {
 pass_env() { local v; for v in "$@"; do [ -n "${!v+x}" ] && printf -- '-e\n%s\n' "$v"; done; }
 
 common_flags() {
-  local gw base_no sc sc_list="" mcp_no="" mcp_ip="" mcp_port="" n
+  local gw base_no sc sc_list="" mcp_no="" mcp_ip="" mcp_port="" n tz
   gw="$(proxy_ip)" || die "cannot resolve egress proxy host"
+  tz="${HERMES_KIT_TIMEZONE:-${HERMES_KIT_AUTOUPDATE_TZ:-America/Los_Angeles}}"
   while IFS= read -r n; do
     [ -n "$n" ] && sc_list="${sc_list:+$sc_list,}$n"
   done < <(sidecar_names)
@@ -198,6 +199,7 @@ common_flags() {
     --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
     --read-only \
     -v "$CA:$CA:ro" \
+    -e "TZ=$tz" \
     -e "SSL_CERT_FILE=$CA" -e "REQUESTS_CA_BUNDLE=$CA" -e "CURL_CA_BUNDLE=$CA" -e "NODE_EXTRA_CA_CERTS=$CA"
   if read -r mcp_ip mcp_port < <(local_mcp_target 2>/dev/null); then
     printf '%s\n' --add-host "mcp-gateway.docker.internal:$mcp_ip"

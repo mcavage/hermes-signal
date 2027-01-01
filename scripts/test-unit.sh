@@ -556,6 +556,7 @@ MOCK
   grep -q "^GITHUB_TOKEN$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^AI_GATEWAY_API_KEY$" "$MOCK_DOCKER_ARGS" || exit 1
   ! grep -q "^OPENAI_API_KEY$" "$MOCK_DOCKER_ARGS" || exit 1
+  grep -q "^TZ=America/Los_Angeles$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^MCP_GATEWAY_URL$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "^MCP_SENTINEL_TOKEN_NAME$" "$MOCK_DOCKER_ARGS" || exit 1
   grep -q "kits-agent-context:ro$" "$MOCK_DOCKER_ARGS" || exit 1

@@ -217,6 +217,7 @@ cmd_doctor() {
   run_check "Hermes packaged in DHI container" "docker logs $HS_HERMES_CTR" \
     docker exec "$HS_HERMES_CTR" test -x "$HERMES_REAL_BIN"
   echo "        $(docker exec "$HS_HERMES_CTR" "$HERMES_REAL_BIN" --version 2>/dev/null | head -n1)"
+  echo "        timezone: $(docker exec "$HS_HERMES_CTR" sh -c 'printf "%s (%s)" "${TZ:-UTC}" "$(date +%Z)"' 2>/dev/null || echo unknown)"
   run_check "gateway RUNNING" "hermes-signal logs gateway (exit 78 = no platform configured yet)" \
     check_gateway_running
   run_check "gateway process has HTTPS_PROXY" "container was created without proxy env; hermes-containers up" \

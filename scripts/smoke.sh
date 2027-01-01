@@ -73,22 +73,26 @@ mkdir -p "$tmp/home"
 docker run --rm -u root -v "$tmp/home:/home/agent/.hermes" --entrypoint sh "$workload" -c 'chown 1000:1000 /home/agent/.hermes && chmod 0700 /home/agent/.hermes'
 docker run -d --name "$SMOKE_CTR" "${RO[@]}" -v "$tmp/home:/home/agent/.hermes" \
   -v "${SMOKE_VOLS[0]}:/home/agent/.cache" -v "${SMOKE_VOLS[1]}:/home/agent/.local" -v "${SMOKE_VOLS[2]}:/home/agent/.config" \
-  -e HERMES_KIT_AUTOUPDATE=true "$hermes" >/dev/null
+  -e TZ=America/Los_Angeles -e HERMES_KIT_AUTOUPDATE=true "$hermes" >/dev/null
 status=""
 for _ in $(seq 1 30); do
   status="$(docker exec "$SMOKE_CTR" supervisorctl -c /etc/hermes-signal/supervisord-hermes.conf status 2>/dev/null || true)"
   grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED)' <<<"$status" && break; sleep 2
 done
 echo "$status"
-version="$(docker exec "$SMOKE_CTR" hermes --version 2>&1 | sed -n '1p')"; echo "installed: $version"
+version_full="$(docker exec "$SMOKE_CTR" hermes --version 2>&1)"
+version="$(printf '%s\n' "$version_full" | sed -n '1p')"; echo "installed: $version"
 if [ -n "$expect" ] && ! grep -qF "${expect#v}" <<<"$version"; then
   echo "::warning::latest release is $expect but the packaged Hermes reports: $version"
 fi
 need "hermes-gateway supervised (not BACKOFF/FATAL)" grep -Eq '^hermes-gateway +(RUNNING|STARTING|EXITED)' <<<"$status"
+need "no pm install-out-of-sync warning on startup" bash -c "! grep -q 'install out of sync' <<<\"\$1\"" _ "$version_full"
+need "pm-pinned tools work (rg, node, npm, pnpm, ffmpeg)" docker exec "$SMOKE_CTR" sh -c 'rg --version >/dev/null && node --version >/dev/null && npm --version >/dev/null && pnpm --version >/dev/null && ffmpeg -version >/dev/null'
+need "timezone defaulted from TZ in config.yaml" docker exec "$SMOKE_CTR" grep -q '^timezone: America/Los_Angeles' /home/agent/.hermes/config.yaml
 need "telemetry question answered (off)" docker exec "$SMOKE_CTR" grep -q '^telemetry:' /home/agent/.hermes/config.yaml
 need "hermes pm runtime resolves (pm status)" docker exec "$SMOKE_CTR" hermes pm status
-need "hermes_bootstrap keeps mcp SDK & baseline [all] selection" docker exec "$SMOKE_CTR" \
-  /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"])'
+need "hermes_bootstrap keeps mcp SDK, baseline [all] selection, and zero pm drift" docker exec "$SMOKE_CTR" \
+  /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"]); d = install.drift(); assert not d, d'
 need "hermes links patched SQLite >= 3.51.3 (WAL-safe)" docker exec "$SMOKE_CTR" \
   /opt/hermes-agent/.venv/bin/python -I -c 'import sqlite3; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version'
 need "gateway run --external-supervisor exists" grep -q -- '--external-supervisor' <<<"$(docker exec "$SMOKE_CTR" hermes gateway run --help 2>&1)"

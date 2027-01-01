@@ -37,6 +37,11 @@ args:
     pattern: '^[A-Za-z0-9._/+-]+$'
     description: IANA timezone for autoUpdateTime (default America/Los_Angeles)
     env: HERMES_KIT_AUTOUPDATE_TZ
+  timezone:
+    default: "America/Los_Angeles"
+    pattern: '^[A-Za-z0-9._/+-]+$'
+    description: IANA timezone for Hermes, cron jobs, and container clocks (default America/Los_Angeles)
+    env: HERMES_KIT_TIMEZONE
   notifyRootUpdate:
     default: "false"
     enum: ["true", "false"]

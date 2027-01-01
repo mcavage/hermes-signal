@@ -50,12 +50,14 @@ if [ -x /opt/hermes-agent/.venv/bin/python ]; then
   /opt/hermes-agent/.venv/bin/python -I -B - "$HERMES_HOME/config.yaml" <<'PY' 2>/dev/null || true
 import os, sys
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from ruamel.yaml import YAML
 
 cfg_path = Path(sys.argv[1])
 mcp_url = os.environ.get("MCP_GATEWAY_URL", "").strip()
 mcp_tok = os.environ.get("MCP_SENTINEL_TOKEN_NAME", "").strip()
 allow_nous = os.environ.get("HERMES_ALLOW_NOUS_CONNECTORS", "").strip().lower() in ("1", "true", "yes", "on")
+tz = os.environ.get("TZ", "").strip()
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -66,6 +68,13 @@ if cfg_path.is_file():
         data = loaded
 
 changed = False
+if tz and not str(data.get("timezone") or "").strip():
+    try:
+        ZoneInfo(tz)
+        data["timezone"] = tz
+        changed = True
+    except Exception:
+        pass
 if mcp_url:
     servers = data.get("mcp_servers")
     if not isinstance(servers, dict):

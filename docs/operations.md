@@ -34,6 +34,7 @@ Pass with `--kit-arg hermes-signal.<name>=<value>` (or via `scripts/setup-cloud.
 | `autoUpdate` | `true` | Check daily for newer DHI container images (`hermes`, `signal`, `browser`), auto-upgrade containers in place, and record pending root `sbx/shell` updates for `status`/`doctor` |
 | `autoUpdateTime` | `00:30` | Daily 24h `HH:MM` time in `autoUpdateTz` for in-place container updates (default `00:30` so an optional `01:00` root-VM rotator never collides) |
 | `autoUpdateTz` | `America/Los_Angeles` | IANA timezone for `autoUpdateTime` |
+| `timezone` | `America/Los_Angeles` | IANA timezone (`TZ`) for Hermes, cron jobs, and container clocks |
 | `notifyRootUpdate` | `false` | Send a Signal message when a newer root `sbx/shell` image is available (off by default; `status`/`doctor` still show it) |
 | `browser` | `true` | Browser container mode: `true`/`chromium` (default, Chromium Headless Shell with real screenshots), `lightpanda` (~20 MB RAM, text-first DOM/JS, no pixel screenshots), or `false` (disabled) |
 | `signalMode` | `note-to-self` | `note-to-self` drops all non-Note-to-Self chats/contacts/groups inside `hs-signal` before Hermes ever sees them; set `all` for a dedicated bot number |

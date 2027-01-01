@@ -73,8 +73,8 @@ RUN set -eux; \
       print('SQLite verified:', sqlite3.sqlite_version)"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git gzip jq unzip xz-utils procps less \
-      libatomic1 ripgrep \
+      bash ca-certificates curl git gzip jq tzdata unzip xz-utils procps less \
+      libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /usr/local/bin \
  && echo 'agent:x:1000:1000::/home/agent:/bin/bash' >> /etc/passwd \
@@ -123,8 +123,8 @@ RUN set -eux; \
     # stamp pmRuntime + runtimeDir so `hermes pm` works cleanly under
     # distribution=docker (Issue #4).
     mkdir -p /opt/hermes-agent/pm-runtime /opt/hermes-agent/tools; \
-    HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
-    /opt/hermes-agent/.venv/bin/python -I -B -c 'import json, pathlib, re, site, tomllib; \
+    HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
+    /opt/hermes-agent/.venv/bin/python -I -B -c 'import json, pathlib, re, shutil, site, tomllib; \
       app_dir = pathlib.Path("/opt/hermes-agent/app"); \
       pm_dir = pathlib.Path("/opt/hermes-agent/pm-runtime"); \
       tools_dir = pathlib.Path("/opt/hermes-agent/tools"); \
@@ -140,9 +140,17 @@ RUN set -eux; \
       opt = tomllib.loads((app_dir / "pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("optional-dependencies", {}); \
       extras = ["all"]; \
       [extras.extend(e.strip() for e in m.group(1).split(",") if e.strip()) for dep in opt.get("all", []) if (m := re.search(r"\[([^\]]+)\]", dep))]; \
+      from pm import ensure, env_for, installed_package; \
       from pm.build_env import _record_selection; \
-      _record_selection(app_dir, extras); \
-      (tools_dir / "facts.json").chmod(0o644)'; \
+      [ensure(name, explicit=True) for name in ("ripgrep", "node", "npm", "pnpm", "ffmpeg")]; \
+      [None if not (inst := installed_package(pkg)) or not inst.binary else (pathlib.Path("/usr/local/bin", cmd).unlink(missing_ok=True), pathlib.Path("/usr/local/bin", cmd).symlink_to(inst.binary)) for cmd, pkg in (("rg", "ripgrep"), ("node", "node"), ("npm", "npm"), ("pnpm", "pnpm"), ("ffmpeg", "ffmpeg"))]; \
+      ff_inst = installed_package("ffmpeg"); \
+      ffprobe = ff_inst.binary.with_name("ffprobe") if ff_inst and ff_inst.binary else None; \
+      (pathlib.Path("/usr/local/bin/ffprobe").unlink(missing_ok=True), pathlib.Path("/usr/local/bin/ffprobe").symlink_to(ffprobe)) if ffprobe and ffprobe.is_file() else None; \
+      npx = shutil.which("npx", path=env_for("npm", base_env={})["PATH"]); \
+      (pathlib.Path("/usr/local/bin/npx").unlink(missing_ok=True), pathlib.Path("/usr/local/bin/npx").symlink_to(npx)) if npx else None; \
+      _record_selection(app_dir, extras)'; \
+    chmod -R a+rX /opt/hermes-agent/tools /opt/hermes-agent/pm-runtime; \
     rm -rf /opt/hermes-agent/app/tests /opt/hermes-agent/app/tests-js \
            /opt/hermes-agent/app/evals /opt/hermes-agent/app/website \
            /opt/hermes-agent/app/apps /opt/hermes-agent/app/ui-tui \
@@ -150,11 +158,12 @@ RUN set -eux; \
            /opt/hermes-agent/app/nix /opt/hermes-agent/app/contributors \
            /root/.cache /tmp/* /tmp/.[!.]*; \
     supervisord --version; \
+    rg --version; node --version; npm --version; pnpm --version; ffmpeg -version | head -n1; \
     /opt/hermes-agent/.venv/bin/hermes --version; \
     HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
       /opt/hermes-agent/.venv/bin/hermes pm status; \
     HOME=/tmp HERMES_HOME=/tmp/.hermes-build-check HERMES_RUNTIME_DIR=/opt/hermes-agent/tools \
-      /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"]), "baseline venv selection out of sync"'; \
+      /opt/hermes-agent/.venv/bin/python -c 'import hermes_bootstrap, mcp; from pm import install; assert install.venv_is_current(extras=["web", "mcp"]), "baseline venv selection out of sync"; d = install.drift(); assert not d, f"pm drift: {d}"'; \
     rm -rf /tmp/.hermes-build-check
 
 COPY --chmod=0755 bin/hermes bin/hermes-container-entry bin/hermes-gateway-run \
